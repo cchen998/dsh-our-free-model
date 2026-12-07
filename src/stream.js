@@ -16,7 +16,7 @@
  */
 
 import crypto from 'node:crypto'
-import { classifyFailure } from './http.js'
+import { UpstreamError, classifyFailure } from './http.js'
 import { restoreToolName } from './upstream.js'
 
 /** DeepSeek v4-family models occasionally leak internal DSML control markup
@@ -193,8 +193,8 @@ class BlockSink {
    *
    * Some gateways split `tool_calls[].function.name` across delta frames — and
    * resolving every fragment on arrival used to fold a half name into a wrong
-   * or unknown tool, surfacing ghost calls (opencode2api v1.4.7 buffers the
-   * same way). The raw name accumulates here and resolves through
+   * or unknown tool, surfacing ghost calls. Buffering the fragments until the
+   * arguments start is the behaviour measured as correct on this lane. The raw name accumulates here and resolves through
    * {@link resolveRawName} once the call's arguments start or the block closes;
    * until then the emitted deltas simply carry no name, which downstream
    * consumers already tolerate (arguments can legitimately precede a name).
@@ -250,7 +250,12 @@ class BlockSink {
         // cannot be trusted; the adapter downgrades such a turn to max-tokens,
         // which makes the harness's assembler prune the call instead of
         // executing it and looping on the model's retry.
-        try { JSON.parse(block.args === '' ? '{}' : block.args) } catch { this.brokenToolCall = argumentsCutMidway(block.args) }
+        try { JSON.parse(block.args === '' ? '{}' : block.args) } catch { if (argumentsCutMidway(block.args)) this.brokenToolCall = true }
+        // The flag is turn-level and must stay monotonic across the calls of a
+        // parallel batch: a later call with complete-but-invalid arguments must
+        // not reset the mark an earlier cut-off call already set, or the turn
+        // escapes the max-tokens downgrade with a truncated call for the
+        // harness to execute.
         // So is a call that never learned its name (issue #92): a relayed model
         // leaked its tool markup mid-text, the gateway half-parsed it into an
         // empty-named call shell, and the harness executed the nameless call as
@@ -388,6 +393,10 @@ function feedChat(sink, payload, renameMap, onFinish) {
     const reasoning = reasoningOf(delta)
     if (reasoning !== undefined) sink.reasoning('r', reasoning)
     if (typeof delta.content === 'string') sink.text('t', delta.content)
+    // A refusal is a real answer: the Chat wire carries it in `delta.refusal`
+    // rather than `delta.content`, and reading only the latter closed the turn
+    // with zero blocks, which the adapter reports as a retryable empty answer.
+    if (typeof delta.refusal === 'string' && delta.refusal !== '') sink.text('t', delta.refusal)
     for (const call of delta.tool_calls ?? []) {
       sink.sawToolCall = true
       const key = sink.toolKey(call)
@@ -456,6 +465,12 @@ function feedResponses(sink, event, onFinish, renameMap) {
     case 'response.output_text.delta':
       sink.text(`t${event.output_index}`, event.delta)
       return
+    // Same answer, same slot: a refusal shares the text key rule so one reply
+    // can never split into two blocks. The paired `response.refusal.done`
+    // repeats the full string and stays unread — reading it would print twice.
+    case 'response.refusal.delta':
+      if (typeof event.delta === 'string' && event.delta !== '') sink.text(`t${event.output_index}`, event.delta)
+      return
     case 'response.reasoning_summary_text.delta':
     case 'response.output_reasoning.text.delta':
       sink.reasoning(`r${event.item_id ?? 'r'}`, event.delta)
@@ -487,6 +502,9 @@ function feedResponses(sink, event, onFinish, renameMap) {
         : event.type === 'response.incomplete' ? 'incomplete'
           : event.type === 'response.completed' ? 'completed' : undefined)
       const incomplete = response?.incomplete_details?.reason
+      if (incomplete === 'content_filter') {
+        throw new UpstreamError('our free model response was blocked by the content filter', 'CONTENT_BLOCKED')
+      }
       onFinish(undefined, 'finish', incomplete === 'max_output_tokens' ? 'length' : status === 'completed' ? 'stop' : status)
       return
     }
@@ -631,6 +649,7 @@ function carriesDelta(payload, wire) {
     // first *visible* one, which on a reasoning-heavy model is minutes after
     // decoding began.
     return (typeof delta.content === 'string' && delta.content !== '')
+      || (typeof delta.refusal === 'string' && delta.refusal !== '')
       || reasoningOf(delta) !== undefined
       || (delta.tool_calls ?? []).length > 0
   })

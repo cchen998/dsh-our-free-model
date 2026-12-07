@@ -4,8 +4,14 @@ import path from 'node:path'
 import net from 'node:net'
 import crypto from 'node:crypto'
 import { createModelRuntime, createRuntimeStores } from '../../src/core/runtime.js'
+import { ROUTE_MAIN, ROUTE_REGION } from '../../src/adapter.js'
+import { modelAvailability } from '../../src/model-test.js'
+import { STATE } from '../../src/probe.js'
+import { buildModelVisibility, isModelHidden } from '../../src/store.js'
+import { publicModelRows as publicCoreModelRows } from '../../src/core/completion.js'
 import { generateKey, rankLanAddresses, startForwardServer, startLanRelay } from '../../src/forward.js'
 import { isLoopbackHost } from '../../src/trust.js'
+import { setFreeLaneProxies, setFreeLaneMaxTries } from '../../src/egress.js'
 import { createManagement } from './management.mjs'
 import { createStandaloneEac } from './eac.mjs'
 import { createChannelRuntime } from './channels/runtime.mjs'
@@ -13,6 +19,11 @@ import { createSubscriptions } from '../../src/subscriptions.js'
 import { createSubscriptionRuntime } from '../../src/subscription-completion.js'
 import { createMagpieEngine, findAgentCli } from '../../src/magpie-engine.js'
 import { createExtensionRuntime } from '../../src/extensions.js'
+import { resolveProductionMode } from '../../src/plugin-platform/production-config.mjs'
+import {
+  CANDIDATE_CAPABILITIES, prepareCandidateDirectory, openCandidateHost, createProductionNativeCandidate,
+  createNativeProductModels, createUsageReadModel, createOptionalWorkbench, openMarketStats,
+} from '../../src/plugin-platform/dist/host.mjs'
 import { builtinDescriptors } from '../../src/plugins.js'
 import { combineSubscriptionRuntimes, createMagpieModels } from '../../src/magpie-models.js'
 
@@ -120,9 +131,20 @@ export async function startStandalone({
   // through here rather than re-derived: a test runner is never a Windows x64
   // host, and the update flow has to be exercisable where CI actually runs.
   desktopPlatform = process.platform, desktopArch = process.arch,
+  nativeCandidate, optionalWorkbenchOptions,
 } = {}) {
   if (!isLoopbackHost(host)) throw new TypeError('the standalone service binds a loopback address only')
   if (typeof dataDir !== 'string' || !path.isAbsolute(dataDir)) throw new TypeError('dataDir must be an absolute path')
+  // `auto` is an explicit opt-in for the sibling extension checkout. It keeps
+  // the native product path independent from the optional Magpie workspace.
+  let nativeDirectory = dataDir
+  const productionMode = resolveProductionMode({ nativeCandidate, env: process.env })
+  if (productionMode.enabled) {
+    nativeDirectory = path.join(dataDir, 'native-product')
+    nativeCandidate = await createProductionNativeCandidate({ ...productionMode.candidateOptions, dataDir: nativeDirectory, logger })
+  }
+  if (nativeCandidate?.purpose === 'product') nativeDirectory = path.join(dataDir, 'native-product')
+  if (nativeCandidate) prepareCandidateDirectory(nativeDirectory, nativeCandidate)
   if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
     throw new TypeError('port must be an integer between 0 and 65535')
   }
@@ -141,7 +163,11 @@ export async function startStandalone({
   let channels
   let subscriptions
   let magpieEngine
+  let optionalWorkbench
   let extensions
+  let marketStatsClient
+  let nativeCandidateReady
+  let nativeModels
   let magpieModels
   let eac
   let timer
@@ -174,6 +200,27 @@ export async function startStandalone({
     relayTarget = undefined
     relayRequestedPort = undefined
     await Promise.all([current?.close(), target?.close()])
+  }
+  /**
+   * Apply the stored exit pool to the egress layer.
+   *
+   * The pool is module-level state in `src/egress.js`, not a store this service
+   * owns, so it has to be pushed after every settings write and once at startup.
+   * A stored entry that no longer parses is dropped rather than failing the boot:
+   * the lane then falls back to the global outlet.
+   */
+  function applyFreeLaneExits() {
+    const lane = stores.settings.get().freeLane ?? {}
+    const proxies = Array.isArray(lane.proxies) ? lane.proxies : []
+    const legacy = String(lane.proxyUrl ?? '').trim()
+    const effective = proxies.length > 0 ? proxies : (legacy === '' ? [] : [legacy])
+    try {
+      setFreeLaneProxies(effective)
+      setFreeLaneMaxTries(lane.maxTries)
+    } catch (error) {
+      logger.warn?.(`our-free-model standalone: a lane exit address is invalid (${error?.message ?? error}); the lane keeps its current exits`)
+      try { setFreeLaneProxies([]) } catch { /* nothing left to clear */ }
+    }
   }
   function reconcileRelay() {
     relayChanges = relayChanges.then(async () => {
@@ -235,6 +282,8 @@ export async function startStandalone({
   }
   try {
     stores = createRuntimeStores({ dataDir, logger })
+    nativeCandidate?.bindUsageReadModel?.(createUsageReadModel({ stats: stores.stats, catalog: () => runtime?.catalog ?? [] }))
+    marketStatsClient = await openMarketStats({ dataDir })
     const { settings } = stores
     const savedPort = settings.get().standalonePort
     const requestedPort = port ?? (Number.isInteger(savedPort) && savedPort >= 0 && savedPort <= 65535 ? savedPort : 18900)
@@ -261,6 +310,7 @@ export async function startStandalone({
     // The model workspace: the same embedded engine the plugin's settings page
     // uses, so both products answer "which providers, which models" the same way.
     magpieEngine = createMagpieEngine({ dataDir, logger })
+    optionalWorkbench = createOptionalWorkbench({ dataDir, logger, managerOptions: { timeoutMs: 600000, ...optionalWorkbenchOptions } })
     // The extension runtime is created just below; the lazy reference gives the
     // magpie lane the enhancement-hook seam without reordering boot.
     let extensionHookRuntime = null
@@ -269,31 +319,96 @@ export async function startStandalone({
       onChanged: () => runtime?.syncAggregateCatalog?.(),
       extensionRuntime: () => extensionHookRuntime,
     })
-    const combinedSubscriptionRuntime = combineSubscriptionRuntimes(magpieModels, subscriptionRuntime)
     // The OFM extension platform, same as the plugin's: the marketplace client,
     // the sandboxed channel host, and the lane they contribute.
     extensions = createExtensionRuntime({
       dataDir, logger, hostVersion: VERSION,
+      // A product candidate installs its built-ins through the store and carries
+      // no snapshot; only a source-built candidate still restores one.
+      ...(nativeCandidate ? { nativeHost: CANDIDATE_CAPABILITIES, ...(nativeCandidate.snapshot ? { nativeSnapshot: nativeCandidate.snapshot } : {}) } : {}),
       onCatalogChanged: () => { try { runtime?.syncExtensionCatalog?.() } catch { /* boot ordering */ } },
     })
     extensionHookRuntime = extensions
     // Built-ins register through the same kernel a third-party plugin uses.
     for (const descriptor of builtinDescriptors()) extensions.registerBuiltin(descriptor)
+    if (nativeCandidate) {
+      nativeCandidateReady = openCandidateHost({ directory: nativeDirectory, options: nativeCandidate, extensions, ready: extensions.init(), hostVersion: VERSION })
+      const candidate = await nativeCandidateReady
+      if (nativeCandidate.purpose === 'product') {
+        // Scopes come from the live runtime: a store install or disable changes
+        // the provider set while the service is up.
+        nativeModels = createNativeProductModels({ candidate, scopesOf: () => candidate.providerScopes(), stats: stores.stats, logger, onChanged: () => runtime?.syncAggregateCatalog?.() })
+        await nativeModels.refresh()
+      }
+    }
+    const combinedSubscriptionRuntime = combineSubscriptionRuntimes(nativeModels, magpieModels, subscriptionRuntime)
     runtime = createModelRuntime({
       ...stores, logger, attributionUserAgent: `${PRODUCT}/${VERSION}`,
       sealedCredential: eac.credential,
       subscriptionRuntime: combinedSubscriptionRuntime,
       extensionRuntime: extensions,
+      accountChannelRuntime: {
+        catalog: () => channels?.publicModelRows() ?? [],
+        refresh: () => channels?.refresh(),
+        complete: (request, onChunk) => channels.complete(request, onChunk),
+      },
     })
-    channels = await createChannelRuntime({ dataDir, logger, stats: stores.stats })
+    channels = await createChannelRuntime({
+      dataDir, logger, stats: stores.stats,
+      onCatalogChanged: () => runtime?.syncAggregateCatalog(),
+    })
     const core = runtime
+    const channelRows = () => channels.publicModelRows()
+    core.syncAggregateCatalog()
+    const completeCatalog = () => [...core.catalog.filter(row => !row.accountChannel), ...channelRows()]
+    const completeState = () => {
+      const base = core.state()
+      const catalog = completeCatalog()
+      // Keep raw native rows and their identity-collision evidence for the
+      // existing direct API. Source-qualified bridge rows remain internal to
+      // the core, where combo dispatch can distinguish the native provider.
+      const familyKeysById = new Map(base.visibility.familyKeysById)
+      for (const row of channelRows()) familyKeysById.set(row.id, null)
+      const visibility = buildModelVisibility(base.settings, familyKeysById)
+      const available = stores.availability.get()
+      const settings = base.settings
+      const expose = settings?.exposeRegionModels !== false
+      const verdictOf = entry => modelAvailability(entry.id, available, Boolean(entry.channel)).availability
+      const probeable = catalog.filter(entry => !entry.channel)
+      const refusedAll = probeable.length > 0 && probeable.every(entry => verdictOf(entry) === STATE.unavailable)
+      const usable = refusedAll ? catalog : catalog.filter(entry => verdictOf(entry) !== STATE.unavailable)
+      const main = []
+      const region = []
+      for (const entry of usable) {
+        if (entry.needsReauth === true) continue
+        if (isModelHidden(entry, settings, visibility)) continue
+        if (verdictOf(entry) !== STATE.regionBlocked) main.push(entry)
+        else if (expose) region.push(entry)
+      }
+      const routableRows = new Set([...main, ...region])
+      const membership = {}
+      if (main.length > 0) membership[ROUTE_MAIN] = [...new Set(main.map(entry => entry.id))]
+      if (region.length > 0) membership[ROUTE_REGION] = [...new Set(region.map(entry => entry.id))]
+      return { ...base, catalog, visibility, membership, routableRows }
+    }
+    const publicRows = () => {
+      const snapshot = completeState()
+      const coreRoutable = core.catalog.filter(row => snapshot.routableRows.has(row))
+      const coreMembership = { [ROUTE_MAIN]: [...new Set(coreRoutable.map(row => row.id))] }
+      return [
+        ...publicCoreModelRows({ ...snapshot, catalog: coreRoutable, membership: coreMembership }),
+        ...channelRows().filter(row => snapshot.routableRows.has(row)),
+      ]
+    }
     runtime = {
       ...core,
       get egress() { return core.egress },
       get gatewayLatency() { return core.gatewayLatency },
-      get catalog() { return [...core.catalog, ...channels.publicModelRows().map(row => ({ ...row, contextWindow: row.context_window, maxOutput: row.max_tokens }))] },
-      state: () => ({ ...core.state(), catalog: [...core.catalog, ...channels.publicModelRows()] }),
-      publicModelRows: () => [...core.publicModelRows(), ...channels.publicModelRows()],
+      // Routing editors use source-qualified account refs, while state() and
+      // publicModelRows() retain the established native direct-model surface.
+      get catalog() { return core.catalog },
+      state: completeState,
+      publicModelRows: publicRows,
       complete: (request, onChunk) => channels.handles(request.model) ? channels.complete(request, onChunk) : core.complete(request, onChunk),
       async refreshCatalog(options) {
         if (stopped) return
@@ -302,8 +417,8 @@ export async function startStandalone({
       },
     }
     management = createManagement({
-      stores, runtime, channels, eac, subscriptions, workbenchOptions, extensions,
-      magpieEngine, magpieModels,
+      stores, runtime, channels, eac, subscriptions, workbenchOptions, extensions, marketStatsClient, nativeCandidate: nativeCandidateReady,
+      magpieEngine, magpieModels, optionalWorkbench,
       desktopPlatform, desktopArch,
       onEngineStarted: () => { settings.update({ magpieEnabled: true }); settings.flush() },
       onSubscriptionsChanged: () => runtime?.syncAggregateCatalog?.(),
@@ -316,6 +431,10 @@ export async function startStandalone({
         lan: lanState(),
       }),
       onSettingsChanged: async () => {
+        // The free lane's exit pool is module-level state in the egress layer, so
+        // it has to be re-applied after every write — the settings route only
+        // validates and stores.
+        applyFreeLaneExits()
         if (!refreshInFlight) scheduleRefresh()
         await reconcileRelay()
       },
@@ -337,7 +456,7 @@ export async function startStandalone({
     // Resume the workspace only when it was running at the last shutdown: the
     // engine is a child process, and starting one nobody asked for would spend
     // memory on every launch.
-    if (settings.get().magpieEnabled === true) {
+    if (!optionalWorkbench && settings.get().magpieEnabled === true) {
       void magpieEngine.start().then(() => magpieModels.refresh()).catch(() => {
         logger.warn?.('our-free-model standalone: model workspace could not resume')
       })
@@ -347,7 +466,7 @@ export async function startStandalone({
         logger.warn?.('our-free-model standalone: 未检测到 Claude Code CLI —— 在模型工作台连接 Claude 前请先安装（npm i -g @anthropic-ai/claude-code）。(Claude Code CLI not found; install it before connecting Claude)')
       }
     }
-    void extensions.init().catch(error => {
+    void (nativeCandidateReady ?? extensions.init()).catch(error => {
       logger.warn?.(`our-free-model standalone: extension mount failed (${error?.message ?? error})`)
     })
     if (!process.env.OFM_TEST_UPSTREAM) extensions.startWatching({ intervalMs: 2000 })
@@ -362,6 +481,7 @@ export async function startStandalone({
       if (settings.get().autoUpdateExtensions === true) void extensions.autoUpdate().catch(() => {})
     }, 6 * 60 * 60 * 1000)
     registryTimer.unref?.()
+    applyFreeLaneExits()
     await reconcileRelay()
 
     function scheduleRefresh() {
@@ -389,6 +509,12 @@ export async function startStandalone({
       product: PRODUCT, version: VERSION, dataDir,
       url: `http://${host === '::1' ? '[::1]' : host}:${listener.port}`,
       managementUrl: `http://${host === '::1' ? '[::1]' : host}:${listener.port}/${management.bootstrapFragment}`,
+      // Available only to an owner holding this in-process service object.
+      // HTTP clients still have exactly the existing authentication surface.
+      createManagementBootstrap() {
+        if (stopped) throw new Error('Standalone service is stopping')
+        return `http://${host === '::1' ? '[::1]' : host}:${listener.port}/${management.mintBootstrap()}`
+      },
       port: listener.port,
       keyFile: path.join(dataDir, 'settings.json'),
       runtime, channels, ready,
@@ -401,13 +527,16 @@ export async function startStandalone({
         const managementClosing = management.dispose()
         eac.dispose()
         magpieModels?.close()
+        nativeModels?.close()
         const engineClosing = magpieEngine?.close()
-        extensions?.dispose()
+        const nativeClosing = nativeCandidateReady?.then(candidate => candidate.close()).finally(() => nativeCandidate?.close?.())
+        const extensionsClosing = Promise.resolve(nativeClosing).then(() => extensions?.dispose())
         runtime.dispose()
         closing = (async () => {
           try {
             await relayChanges
-            await Promise.all([managementClosing, closeRelay(), listener.close(), channels.close(), engineClosing])
+            await Promise.all([managementClosing, closeRelay(), listener.close(), channels.close(), engineClosing, optionalWorkbench?.close(), extensionsClosing])
+            await marketStatsClient?.close?.()
           } finally {
             try { stores.dispose() } finally { await releaseLock() }
           }
@@ -419,10 +548,15 @@ export async function startStandalone({
     stopped = true
     clearTimeout(timer)
     await management?.dispose()
+    nativeModels?.close()
+    await nativeCandidateReady?.then(candidate => candidate.close()).catch(() => {})
+    await nativeCandidate?.close?.().catch(() => {})
     eac?.dispose()
     magpieModels?.close()
     await magpieEngine?.close()
-    extensions?.dispose()
+    await optionalWorkbench?.close()
+    await extensions?.dispose()
+    await marketStatsClient?.close?.()
     runtime?.dispose()
     await relayChanges
     await closeRelay()

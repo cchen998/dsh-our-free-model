@@ -2,10 +2,16 @@ import { modelAvailability } from '../../src/model-test.js'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { buildStats } from '../../src/core/stats.js'
+import { routableModelIds } from '../../src/core/completion.js'
 import { generateKey } from '../../src/forward.js'
 import { structuralRejection } from '../../src/trust.js'
+import { workbenchHttpFailure, serveCandidateRpc, isCandidatePageResource } from '../../src/plugin-platform/dist/host.mjs'
 import { openLoginTerminal } from './login-terminal.mjs'
-import { publicModelVisibility, validateModelVisibility, isModelHidden } from '../../src/store.js'
+import {
+  publicModelVisibility, validateModelVisibility, isModelHiddenByGroup, isModelHiddenByLane,
+  isModelHiddenByAllowlist, hiddenIdsFor, visibleIdsFor, visibilityLaneOf,
+} from '../../src/store.js'
+import { freeLaneExitSnapshot, clearLaneExits, laneProxyEcho } from '../../src/egress.js'
 import { createWorkbench } from './workbench.mjs'
 import { createProviderManagement } from './providers.mjs'
 import { createWorkbenchLibrary } from './library.mjs'
@@ -40,39 +46,83 @@ function matches(actual, expected) {
   return left.length === right.length && crypto.timingSafeEqual(left, right)
 }
 
+function langOf(req) { return req?.headers?.['x-ofm-lang'] === 'en' ? 'en' : 'zh' }
+function msg(req, zh, en) { return langOf(req) === 'en' ? en : zh }
+
 async function readBody(req, limit = MAX_BODY_BYTES) {
   if (!String(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) {
-    throw fail(415, '请求必须使用 application/json')
+    throw fail(415, msg(req, '请求必须使用 application/json', 'Request must use application/json'))
   }
   let bytes = 0
   const chunks = []
   for await (const chunk of req) {
     bytes += chunk.length
-    if (bytes > limit) throw fail(413, '请求内容过大')
+    if (bytes > limit) throw fail(413, msg(req, '请求内容过大', 'Request body too large'))
     chunks.push(chunk)
   }
   let value
-  try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { throw fail(400, '请求不是有效 JSON') }
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw fail(400, '请求必须是 JSON 对象')
+  try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { throw fail(400, msg(req, '请求不是有效 JSON', 'Request is not valid JSON')) }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw fail(400, msg(req, '请求必须是 JSON 对象', 'Request must be a JSON object'))
   return value
 }
 
-function validateSettings(patch) {
+function validateSettings(patch, lang = 'zh') {
+  const m = (zh, en) => lang === 'en' ? en : zh
   const visibility = validateModelVisibility(patch)
   const booleans = new Set(['enabled', 'exposeRegionModels', 'streamRecovery', 'standaloneProbe', 'standaloneLanEnabled', 'developerPlugins', 'autoUpdateExtensions'])
   const numbers = { probeIntervalMinutes: [1, 1440], defaultMaxTokens: [512, 131072], standaloneLanPort: [0, 65535] }
   const result = {}
   for (const [key, value] of Object.entries(patch)) {
     if (Object.hasOwn(visibility, key)) { result[key] = visibility[key]; continue }
+    if (key === 'freeLane') { result[key] = validateFreeLane(value); continue }
     if (booleans.has(key)) {
-      if (typeof value !== 'boolean') throw fail(400, `${key} 必须是布尔值`)
+      if (typeof value !== 'boolean') throw fail(400, `${key} ${m('必须是布尔值', 'must be a boolean')}`)
     } else if (Object.hasOwn(numbers, key)) {
       const [min, max] = numbers[key]
-      if (!Number.isInteger(value) || value < min || value > max) throw fail(400, `${key} 必须是 ${min} 到 ${max} 的整数`)
-    } else throw fail(400, `不支持的设置字段：${key}`)
+      if (!Number.isInteger(value) || value < min || value > max) throw fail(400, `${key} ${m(`必须是 ${min} 到 ${max} 的整数`, `must be an integer from ${min} to ${max}`)}`)
+    } else throw fail(400, m(`不支持的设置字段：${key}`, `Unsupported settings field: ${key}`))
     result[key] = value
   }
   return result
+}
+
+/**
+ * The free lane's exit pool.
+ *
+ * `proxies` is a list of addresses, each optionally marked `#pool` (a rotating
+ * endpoint, never cooled). `maxTries` bounds how many exits one request may
+ * walk. Every address is validated here so a typo fails the write rather than
+ * every turn — the same contract the desktop settings route holds.
+ */
+function validateFreeLane(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw fail(400, 'freeLane 必须是对象')
+  const out = {}
+  if (value.proxies !== undefined) {
+    if (!Array.isArray(value.proxies)) throw fail(400, 'freeLane.proxies 必须是数组')
+    const proxies = []
+    for (const raw of value.proxies) {
+      if (typeof raw !== 'string') throw fail(400, 'freeLane.proxies 的每一项必须是字符串')
+      const text = raw.trim()
+      if (text === '') continue
+      let candidate = text
+      if (/^pool\+/i.test(candidate)) candidate = candidate.slice(5).trim()
+      if (/#pool$/i.test(candidate)) candidate = candidate.replace(/#pool$/i, '').trim()
+      let parsed
+      try { parsed = new URL(candidate) } catch { throw fail(400, `出口地址无法解析：${text}`) }
+      if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(parsed.protocol)) {
+        throw fail(400, `出口地址的协议不受支持：${parsed.protocol}（可用 http / https / socks5 / socks5h）`)
+      }
+      proxies.push(text)
+    }
+    out.proxies = proxies
+  }
+  if (value.maxTries !== undefined) {
+    if (!Number.isInteger(value.maxTries) || value.maxTries < 1 || value.maxTries > 8) {
+      throw fail(400, 'freeLane.maxTries 必须是 1 到 8 的整数')
+    }
+    out.maxTries = value.maxTries
+  }
+  return out
 }
 
 export function managementSettings(value) {
@@ -88,11 +138,36 @@ export function managementSettings(value) {
     defaultMaxTokens: value.defaultMaxTokens ?? 32768,
     developerPlugins: value.developerPlugins === true,
     autoUpdateExtensions: value.autoUpdateExtensions === true,
+    // The free lane's own exit pool. Addresses are credentials, so only the
+    // masked list and the pool size go out here — never the URLs themselves.
+    freeLane: {
+      proxies: Array.isArray(value.freeLane?.proxies) ? value.freeLane.proxies.map(entry => outletMask(entry)) : [],
+      maxTries: value.freeLane?.maxTries ?? 3,
+    },
+  }
+}
+
+/**
+ * Protocol + host + port only; userinfo, path and query are dropped.
+ *
+ * The `#pool` marker is not a credential and is part of the address's meaning —
+ * a rotating endpoint is never cooled, so dropping the marker would show a pool
+ * entry as an ordinary static one and invite the reader to expect cooldown
+ * behaviour that does not apply to it.
+ */
+function outletMask(raw) {
+  const text = String(raw)
+  try {
+    const url = new URL(text.replace(/^pool\+/i, '').replace(/#pool$/i, '').trim())
+    const pool = /^pool\+/i.test(text.trim()) || /#pool$/i.test(text.trim())
+    return `${url.protocol}//${url.host}${pool ? '#pool' : ''}`
+  } catch {
+    return '…'
   }
 }
 
 /** 管理读写要求鉴权；登录恢复仅允许同源页面触发固定本机动作。 */
-export function createManagement({ stores, runtime, channels, eac, subscriptions, workbenchOptions, magpieEngine, magpieModels, extensions, onEngineStarted, onSubscriptionsChanged, info, onSettingsChanged, loginTerminal = openLoginTerminal, desktopPlatform = process.platform, desktopArch = process.arch }) {
+export function createManagement({ stores, runtime, channels, eac, subscriptions, workbenchOptions, magpieEngine, magpieModels, optionalWorkbench, extensions, marketStatsClient, nativeCandidate, onEngineStarted, onSubscriptionsChanged, info, onSettingsChanged, loginTerminal = openLoginTerminal, desktopPlatform = process.platform, desktopArch = process.arch }) {
   // `desktopPlatform`/`desktopArch` are threaded from the caller instead of read
   // from `process` so the Windows-only update flow stays exercisable on a test
   // runner that is neither (`desktop-update.mjs` already takes them this way).
@@ -175,7 +250,7 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
     if (stores.settings.writeFailed) {
       // 不向页面谎报保存成功；保留原运行配置并由后续写入重试落盘。
       stores.settings.value = previous
-      throw fail(500, '无法保存设置，请检查数据目录权限和磁盘空间')
+      throw Object.assign(fail(500, '无法保存设置，请检查数据目录权限和磁盘空间'), { en: 'Unable to save settings; check the data directory permissions and disk space' })
     }
   }
   const workbench = runtime && typeof info().dataDir === 'string' ? createWorkbench({
@@ -193,7 +268,10 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
   const summary = () => {
     const state = runtime.state()
     const available = stores.availability.get()
-    const routable = new Set(runtime.publicModelRows().map(entry => entry.id))
+    // The full service reports routability per concrete row. A core runtime
+    // only reports routable ids, so keep this management module usable by both.
+    const routableRows = state.routableRows
+    const routableIds = routableRows === undefined ? routableModelIds(state) : null
     return {
       ...info(),
       channels: channels?.state(),
@@ -202,6 +280,9 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       catalogSyncedAt: stores.settings.get().catalogSyncedAt ?? 0,
       probedAt: available.at ?? 0,
       lane: available.lane ?? null,
+      // The free lane's exits with their live cooldown, so the page can show
+      // which route is spent and for how long.
+      laneExits: freeLaneExitSnapshot(),
       extensions: extensions !== undefined ? { installed: extensions.listInstalled() } : null,
       plugins: extensions !== undefined ? {
         installedCount: extensions.listInstalled().filter(record => record.builtin !== true).length,
@@ -213,11 +294,17 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
         const measured = modelAvailability(entry.id, available, Boolean(entry.channel))
         return ({
         id: entry.id, name: entry.name, channel: entry.channel ?? 'anonymous',
+        needsReauth: entry.needsReauth === true,
         vision: entry.vision === true, reasoning: entry.reasoning === true || (entry.reasoning !== null && typeof entry.reasoning === 'object'),
         contextWindow: entry.contextWindow ?? entry.context_window, maxOutput: entry.maxOutput ?? entry.max_tokens,
-        routable: routable.has(entry.id),
-        hiddenByUser: isModelHidden(entry, state.settings),
-        hiddenByGroup: isModelHidden(entry, { ...state.settings, hiddenModelIds: [] }),
+        routable: routableRows === undefined ? routableIds.has(entry.id) : routableRows.has(entry),
+        hiddenByUser: hiddenIdsFor(entry, state.visibility).length > 0,
+        hiddenIds: hiddenIdsFor(entry, state.visibility),
+        visibleIds: visibleIdsFor(entry, state.visibility),
+        hiddenByGroup: isModelHiddenByGroup(entry, state.settings),
+        hiddenByLane: isModelHiddenByLane(entry, state.visibility),
+        hiddenByAllowlist: isModelHiddenByAllowlist(entry, state.visibility),
+        visibilityLane: visibilityLaneOf(entry),
         ...measured, availability: measured.availabilitySource === 'listing' ? 'listed' : measured.availability,
       }) }),
     }
@@ -285,12 +372,12 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       // 此入口发生在登录前，必须有浏览器的同源 Origin，拒绝跨站和无来源调用。
       if (req.headers.origin !== new URL(`http://${req.headers.host}`).origin ||
           req.headers['sec-fetch-site'] !== 'same-origin') {
-        throw fail(403, '请从本机登录页面点击获取令牌')
+        throw fail(403, msg(req, '请从本机登录页面点击获取令牌', 'Open the login page on this machine to get a token'))
       }
       const body = await readBody(req)
-      if (Object.keys(body).length !== 0) throw fail(400, '获取令牌不接受路径或命令参数')
+      if (Object.keys(body).length !== 0) throw fail(400, msg(req, '获取令牌不接受路径或命令参数', 'Getting a token does not accept path or command arguments'))
       if (terminalOpening || (terminalOpenedAt !== null && Date.now() - terminalOpenedAt < 30_000)) {
-        throw fail(429, '已请求打开终端，请检查弹出的窗口，30 秒后可重试')
+        throw fail(429, msg(req, '已请求打开终端，请检查弹出的窗口，30 秒后可重试', 'Terminal already requested; check the opened window and retry in 30 seconds'))
       }
       terminalOpening = true
       try {
@@ -304,9 +391,16 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       const body = await readBody(req)
       const validBootstrap = bootstrap !== null && bootstrap.until > Date.now() && matches(body.bootstrapToken, bootstrap.token)
       const validManagementKey = matches(body.key, stores.settings.get().managementKey)
-      if (!validBootstrap && !validManagementKey && !matches(body.key, stores.settings.get().forwardKey)) throw fail(401, '登录链接已失效或登录令牌不正确')
+      if (!validBootstrap && !validManagementKey && !matches(body.key, stores.settings.get().forwardKey)) throw fail(401, msg(req, '登录链接已失效或登录令牌不正确', 'Login link expired or login token incorrect'))
       pruneSessions()
-      if (sessions.size >= 64) throw fail(429, '管理会话过多，请稍后重试')
+      // A desktop reopen replaces this browser's session. Do not accumulate
+      // one live record per tray click until the 64-session fence is reached.
+      if (validBootstrap) {
+        const previous = cookie(req)
+        sessions.delete(previous)
+        privilegedSessions.delete(previous)
+      }
+      if (sessions.size >= 64) throw fail(429, msg(req, '管理会话过多，请稍后重试', 'Too many management sessions; retry later'))
       // The bootstrap link is deliberately single-use (a test pins that: a
       // replayable one-time link is a replayable credential). What #557 asked
       // for is the *session* surviving normal use, which `touchSession` now
@@ -332,6 +426,7 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       || pathname === `${PREFIX}/engine` || pathname.startsWith(`${PREFIX}/engine/`)
       || pathname === `${PREFIX}/extensions` || pathname.startsWith(`${PREFIX}/extensions/`)
       || pathname === `${PREFIX}/plugins` || pathname.startsWith(`${PREFIX}/plugins/`)
+      || pathname === `${PREFIX}/native` || pathname.startsWith(`${PREFIX}/native/`)
       || pathname === `${PREFIX}/feedback` || pathname.startsWith(`${PREFIX}/feedback/`)
     // A sandboxed plugin page inside the workspace carries a per-run HMAC
     // capability in its own path; it has an opaque origin and cannot send this
@@ -341,9 +436,13 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
     const enginePluginAsset = ['GET', 'HEAD'].includes(req.method)
       && /^\/api\/management\/engine\/ui\/_magpie\/plugin\/[a-f0-9]{32}\/[^?]+$/.test(pathname)
     const pluginPageAsset = ['GET', 'HEAD'].includes(req.method) && pluginAssetPath(pathname)
-    if (!authenticated(req) && !enginePluginAsset && !pluginPageAsset) throw fail(401, '请先登录管理页面')
-    if (privilegedManagementRoute && !sessionAuthenticated(req) && !enginePluginAsset && !pluginPageAsset) {
-      throw fail(403, '此管理操作需要已登录的本地管理会话')
+    const nativePageAsset = ['GET', 'HEAD'].includes(req.method) && pathname.startsWith(`${PREFIX}/native/`) && isCandidatePageResource(pathname.slice(`${PREFIX}/native/`.length))
+    if (!authenticated(req) && !enginePluginAsset && !pluginPageAsset && !nativePageAsset) throw fail(401, msg(req, '请先登录管理页面', 'Sign in to the management page first'))
+    if (privilegedManagementRoute && !sessionAuthenticated(req) && !enginePluginAsset && !pluginPageAsset && !nativePageAsset) {
+      throw fail(403, msg(req, '此管理操作需要已登录的本地管理会话', 'This management operation requires a signed-in local management session'))
+    }
+    if (pathname.startsWith(`${PREFIX}/native/`)) {
+      return serveCandidateRpc(nativeCandidate, req, res, pathname.slice(`${PREFIX}/native/`.length))
     }
     // ── the plugin center (behind the same session fence) ────────────────────
     // `/plugins` is the current surface; `/extensions` stays as an alias so an
@@ -364,10 +463,29 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
         // failed, rather than being told the index is unreadable when it is
         // simply still downloading.
         const status = await extensions.registryStatusSoon()
+        const marketItemIds = [...new Set([
+          ...(status.registry?.plugins ?? []).map(entry => entry.id),
+          ...extensions.listInstalled().map(entry => entry.id),
+        ])]
+        const marketStatsChunks = marketStatsClient === undefined ? [] : await Promise.all(
+          Array.from({ length: Math.ceil(marketItemIds.length / 100) }, (_, index) =>
+            marketStatsClient.stats(marketItemIds.slice(index * 100, index * 100 + 100))),
+        )
+        const marketStatsItems = marketStatsChunks.flatMap((chunk, index) => chunk.items ?? marketItemIds.slice(index * 100, index * 100 + 100).map(itemId => ({
+          itemId, known: false, reason: chunk.reason ?? 'unavailable', sampledAt: chunk.sampledAt ?? null,
+          likeCount: null, downloads: null, weekDownloads: null, weekUses: null, liked: null,
+          recommendedAt: null, updatedAt: null, externalMagpieUsers: null,
+        })))
         return reply(200, {
           installed: extensions.listInstalled(),
           registry: status.registry,
           registryError: status.error,
+          marketStats: {
+            items: marketStatsItems,
+            freshness: marketStatsChunks.length > 0 && marketStatsChunks.every(chunk => chunk.freshness === 'fresh') ? 'fresh'
+              : marketStatsChunks.some(chunk => chunk.freshness === 'stale') ? 'stale' : 'unknown',
+            sampledAt: marketStatsChunks.map(chunk => chunk.sampledAt).filter(Boolean).sort().at(-1) ?? null,
+          },
           pages: extensions.pages(),
           audit: extensions.auditTail(100),
           updates: extensions.updatesAvailable(),
@@ -380,6 +498,36 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       }
       if (method === 'GET' && suffix === '/pages') return reply(200, { pages: extensions.pages() })
       if (method === 'GET' && suffix === '/audit') return reply(200, { entries: extensions.auditTail(100) })
+      if (method === 'GET' && suffix === '/history') {
+        try {
+          const id = new URL(req.url ?? '/', 'http://localhost').searchParams.get('id') ?? ''
+          return reply(200, { id, versions: extensions.installedHistory(id) })
+        } catch (error) { return reply(400, { error: String(error?.message ?? error) }) }
+      }
+      if (method === 'POST' && (suffix === '/market-stats/like' || suffix === '/market-stats/unlike')) {
+        try {
+          const body = await readJsonBody()
+          const itemId = String(body?.id ?? '')
+          const idempotencyKey = String(body?.idempotencyKey ?? '')
+          const result = suffix.endsWith('/like')
+            ? await marketStatsClient?.like(itemId, idempotencyKey)
+            : await marketStatsClient?.unlike(itemId, idempotencyKey)
+          return reply(200, result ?? { known: false, reason: 'endpoint-unavailable', itemId, likeCount: null, liked: null })
+        } catch (error) {
+          return reply(error.statusCode ?? 400, { error: String(error?.message ?? error) })
+        }
+      }
+      if (method === 'POST' && suffix === '/market-stats/download') {
+        try {
+          const body = await readJsonBody()
+          const itemId = String(body?.id ?? '')
+          const idempotencyKey = String(body?.idempotencyKey ?? '')
+          const result = await marketStatsClient?.signal(itemId, 'download', idempotencyKey)
+          return reply(200, result ?? { known: false, reason: 'endpoint-unavailable', itemId, downloads: null })
+        } catch (error) {
+          return reply(error.statusCode ?? 400, { error: String(error?.message ?? error) })
+        }
+      }
       if (method === 'GET' && suffix === '/cover') {
         const id = new URL(req.url ?? '/', 'http://localhost').searchParams.get('id') ?? ''
         const image = await extensions.coverImage(id)
@@ -399,11 +547,30 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       if (method === 'POST' && suffix === '/install') {
         try {
           const body = await readJsonBody()
-          const record = await extensions.install(String(body?.id ?? ''), { version: typeof body?.version === 'string' ? body.version : undefined })
+          const id = String(body?.id ?? '')
+          const record = await extensions.install(id, { version: typeof body?.version === 'string' ? body.version : undefined })
+          if (typeof marketStatsClient?.signal === 'function') {
+            void marketStatsClient.signal(id, 'download', `install-${crypto.randomUUID()}`)
+              .catch(error => { /* metrics stay outside the package install transaction */ })
+          }
           return reply(200, { ok: true, record, installed: extensions.listInstalled(), pages: extensions.pages() })
         } catch (error) {
           return reply(400, { error: String(error?.message ?? error) })
         }
+      }
+      if (method === 'POST' && suffix === '/pin') {
+        try {
+          const body = await readJsonBody()
+          const record = extensions.setPinnedVersion(String(body?.id ?? ''), body?.version === null ? null : String(body?.version ?? ''))
+          return reply(200, { ok: true, record, installed: extensions.listInstalled(), registry: extensions.registryView() })
+        } catch (error) { return reply(400, { error: String(error?.message ?? error) }) }
+      }
+      if (method === 'POST' && suffix === '/rollback') {
+        try {
+          const body = await readJsonBody()
+          const record = await extensions.rollback(String(body?.id ?? ''), String(body?.version ?? ''))
+          return reply(200, { ok: true, record, installed: extensions.listInstalled(), pages: extensions.pages() })
+        } catch (error) { return reply(400, { error: String(error?.message ?? error) }) }
       }
       if (method === 'POST' && suffix === '/install-local') {
         try {
@@ -495,23 +662,35 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       json(res, 200, summary())
     } else if (method === 'GET' && pathname === `${PREFIX}/stats`) {
       json(res, 200, buildStats(stores.stats.get(), runtime.catalog))
+    } else if (pathname === `${PREFIX}/engine/optional` && method === 'GET') {
+      if (!optionalWorkbench) throw fail(503, 'MAGPIE_OPTIONAL_NOT_AVAILABLE')
+      json(res, 200, await optionalWorkbench.snapshot())
+    } else if (pathname.startsWith(`${PREFIX}/engine/optional/`) && method === 'POST') {
+      if (!optionalWorkbench) throw fail(503, 'MAGPIE_OPTIONAL_NOT_AVAILABLE')
+      const body = await readBody(req)
+      const controller = new AbortController(), abort = () => controller.abort()
+      req.once('aborted', abort); res.once('close', abort)
+      try { json(res, 200, await optionalWorkbench.dispatch(pathname.slice(`${PREFIX}/engine/optional/`.length), body, { signal: controller.signal })) }
+      finally { req.removeListener('aborted', abort); res.removeListener('close', abort) }
     } else if (method === 'GET' && pathname === `${PREFIX}/engine/status`) {
       json(res, 200, magpieEngine?.status() ?? { state: 'unavailable', available: false })
     } else if (method === 'POST' && pathname === `${PREFIX}/engine/start`) {
       await readBody(req)
-      if (!magpieEngine) throw fail(503, '模型工作台不可用')
+      if (optionalWorkbench) { json(res, 200, (await optionalWorkbench.dispatch('enable')).status); return }
+      if (!magpieEngine) throw fail(503, msg(req, '模型工作台不可用', 'The model workspace is unavailable'))
       await magpieEngine.start()
       await magpieModels?.refresh()
       onEngineStarted?.()
       json(res, 200, magpieEngine.status())
     } else if (method === 'POST' && pathname === `${PREFIX}/engine/refresh`) {
       await readBody(req)
-      if (!magpieEngine) throw fail(503, '模型工作台不可用')
+      if (optionalWorkbench) { json(res, 200, await optionalWorkbench.snapshot()); return }
+      if (!magpieEngine) throw fail(503, msg(req, '模型工作台不可用', 'The model workspace is unavailable'))
       await magpieModels?.refresh()
       json(res, 200, { ok: true })
     } else if (pathname === `${PREFIX}/engine/ui` || pathname.startsWith(`${PREFIX}/engine/ui/`)) {
-      if (!magpieEngine) throw fail(503, '模型工作台不可用')
-      if (magpieEngine.status().state !== 'ready') throw fail(503, '模型工作台尚未启动')
+      if (!magpieEngine) throw fail(503, msg(req, '模型工作台不可用', 'The model workspace is unavailable'))
+      if (!optionalWorkbench && magpieEngine.status().state !== 'ready') throw fail(503, msg(req, '模型工作台尚未启动', 'The model workspace has not started yet'))
       if (pathname === `${PREFIX}/engine/ui` && !req.url.endsWith('/')) {
         res.writeHead(302, { location: `${PREFIX}/engine/ui/` })
         return res.end()
@@ -520,7 +699,7 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       // mount; a POST from it is how the workspace reports a change, and the
       // published catalog has to follow.
       res.once('finish', () => {
-        if (req.method === 'POST') void magpieModels?.refresh().catch(() => {})
+        if (!optionalWorkbench && req.method === 'POST') void magpieModels?.refresh().catch(() => {})
       })
       const upstream = req.url.slice(PREFIX.length + '/engine/ui'.length) || '/'
       // The engine derives its visible mount from the plugin build's own path
@@ -528,7 +707,8 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       // different prefix, so both the mount it should treat as its own and the
       // prefix it should emit are passed explicitly instead of guessed.
       const mount = `${PREFIX}/engine/ui/`
-      await magpieEngine.proxy(req, res, upstream, { prefix: mount, mount })
+      if (optionalWorkbench) await optionalWorkbench.withConnection(connection => magpieEngine.proxy(req, res, upstream, { prefix: mount, mount, connection }))
+      else await magpieEngine.proxy(req, res, upstream, { prefix: mount, mount })
       return
     } else if (pathname === `${PREFIX}/workbench` && method === 'GET' && workbench) {
       json(res, 200, { clients: workbench.clients(), accounts: subscriptions?.list() ?? [] })
@@ -538,14 +718,14 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       if (action === 'save') json(res, 200, workbench.save(body))
       else if (action === 'launch') json(res, 200, await workbench.launch(body))
       else if (action === 'stop') json(res, 200, await workbench.stop(body))
-      else throw fail(404, '客户端操作不存在')
+      else throw fail(404, msg(req, '客户端操作不存在', 'Client operation not found'))
     } else if (pathname === `${PREFIX}/library` && method === 'GET' && library) {
       json(res, 200, library.list())
     } else if (pathname === `${PREFIX}/routing` && method === 'GET' && routingManagement) {
       json(res, 200, routingManagement.list())
     } else if (pathname.startsWith(`${PREFIX}/routing/`) && method === 'POST' && routingManagement) {
       const action = pathname.slice(`${PREFIX}/routing/`.length)
-      if (!['save', 'remove', 'preview'].includes(action)) throw fail(404, '路由组操作不存在')
+      if (!['save', 'remove', 'preview'].includes(action)) throw fail(404, msg(req, '路由组操作不存在', 'Routing group operation not found'))
       json(res, 200, routingManagement[action](await readBody(req, 128 * 1024)))
     } else if (pathname.startsWith(`${PREFIX}/library/`) && method === 'POST' && library) {
       const action = pathname.slice(`${PREFIX}/library/`.length)
@@ -554,14 +734,14 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
         'resources/save': 'saveResource', 'resources/remove': 'removeResource',
       }
       const body = await readBody(req, 1024 * 1024 + 8192)
-      if (!Object.hasOwn(actions, action)) throw fail(404, '资源操作不存在')
+      if (!Object.hasOwn(actions, action)) throw fail(404, msg(req, '资源操作不存在', 'Library operation not found'))
       json(res, 200, library[actions[action]](body))
     } else if (pathname === `${PREFIX}/providers` && method === 'GET' && providerManagement) {
       json(res, 200, providerManagement.list())
     } else if (pathname.startsWith(`${PREFIX}/providers/`) && method === 'POST' && providerManagement) {
       const action = pathname.slice(`${PREFIX}/providers/`.length)
       const body = await readBody(req, 128 * 1024)
-      if (!['save', 'remove', 'test', 'discover'].includes(action)) throw fail(404, '供应商操作不存在')
+      if (!['save', 'remove', 'test', 'discover'].includes(action)) throw fail(404, msg(req, '供应商操作不存在', 'Provider operation not found'))
       const controller = new AbortController()
       const abort = () => controller.abort()
       res.once('close', abort)
@@ -589,7 +769,7 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
         res.once('close', abort)
         try { await subscriptions.refreshQuota({ ...body, signal: controller.signal }) }
         finally { res.removeListener('close', abort) }
-      } else throw fail(404, '订阅操作不存在')
+      } else throw fail(404, msg(req, '订阅操作不存在', 'Subscription operation not found'))
       runtime.syncAggregateCatalog()
       json(res, 200, { accounts: subscriptions.list() })
     } else if (method === 'GET' && pathname === `${PREFIX}/feedback`) {
@@ -607,7 +787,7 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       const body = await readBody(req, 8 * 1024 * 1024)
       if (body.method === 'gateway.getEnabled' || body.method === 'gateway.setEnabled') {
         if (body.method === 'gateway.setEnabled') {
-          if (typeof body.payload?.enabled !== 'boolean') throw fail(400, 'enabled 必须是布尔值')
+          if (typeof body.payload?.enabled !== 'boolean') throw fail(400, msg(req, 'enabled 必须是布尔值', 'enabled must be a boolean'))
           persist({ enabled: body.payload.enabled })
           await onSettingsChanged()
         }
@@ -638,9 +818,9 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
         else if (route === '/eac/login/cancel') result = eac.cancel(params.get('link') ?? '')
         else if (route === '/eac/logout') result = await eac.logout()
       }
-      if (result === undefined) throw fail(404, 'EAC 接口不存在')
+      if (result === undefined) throw fail(404, msg(req, 'EAC 接口不存在', 'EAC endpoint not found'))
       if (result.error) throw fail(502, result.error)
-      if (result.ok === false) throw fail(500, '无法移除本地授权')
+      if (result.ok === false) throw fail(500, msg(req, '无法移除本地授权', 'Unable to remove local authorization'))
       json(res, 200, result)
     } else if (method === 'GET' && pathname === `${PREFIX}/disclaimer`) {
       json(res, 200, { ...DISCLAIMER, acknowledged: disclaimerAcknowledged(stores.settings.get()) })
@@ -648,10 +828,24 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       persist({ disclaimerAck: DISCLAIMER_VERSION })
       json(res, 200, { ok: true, acknowledged: true })
     } else if (method === 'POST' && pathname === `${PREFIX}/settings`) {
-      const patch = validateSettings(await readBody(req))
+      const patch = validateSettings(await readBody(req), langOf(req))
       persist(patch)
       await onSettingsChanged()
       json(res, 200, { settings: managementSettings(stores.settings.get()), lan: info().lan })
+    } else if (method === 'POST' && pathname === `${PREFIX}/lane/echo`) {
+      // Test one exit: dial a third-party echo service, never the free gateway,
+      // so a test never spends quota. `proxy` names the exit to test; omitting it
+      // tests whichever exit the lane would pick right now.
+      const body = await readBody(req)
+      try {
+        json(res, 200, { ok: true, ...await laneProxyEcho({ proxy: typeof body?.proxy === 'string' ? body.proxy : undefined }) })
+      } catch (error) {
+        throw fail(502, String(error?.message ?? error).slice(0, 200))
+      }
+    } else if (method === 'POST' && pathname === `${PREFIX}/lane/clear`) {
+      // Lift the cooldown on every exit. The lane-level quota breaker lives in the
+      // plugin's availability store, not here; this route is about exits.
+      json(res, 200, { ok: true, exits: clearLaneExits(), laneExits: freeLaneExitSnapshot() })
     } else if (method === 'GET' && pathname === `${PREFIX}/lan/key`) {
       json(res, 200, { key: stores.settings.get().standaloneLanKey ?? '' })
     } else if (method === 'POST' && pathname === `${PREFIX}/lan/key/rotate`) {
@@ -663,7 +857,7 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       json(res, 200, { key: stores.settings.get().forwardKey })
     } else if (method === 'POST' && pathname === `${PREFIX}/key/rotate`) {
       const body = await readBody(req)
-      if (body.confirm !== true) throw fail(400, '请确认轮换 API Key')
+      if (body.confirm !== true) throw fail(400, msg(req, '请确认轮换 API Key', 'Confirm API key rotation'))
       const id = cookie(req)
       persist({ forwardKey: generateKey() })
       // 仅当前管理会话保留；旧密钥与其他会话立即失效。
@@ -677,13 +871,13 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       json(res, 200, { key: stores.settings.get().forwardKey })
     } else if (method === 'POST' && pathname === `${PREFIX}/models/refresh`) {
       const body = await readBody(req)
-      if (body.probe !== undefined && typeof body.probe !== 'boolean') throw fail(400, 'probe 必须是布尔值')
+      if (body.probe !== undefined && typeof body.probe !== 'boolean') throw fail(400, msg(req, 'probe 必须是布尔值', 'probe must be a boolean'))
       const { sources } = await runtime.refreshCatalog({ probe: body.probe === true, force: body.probe === true, report: true })
       json(res, 200, { ...summary(), sources })
     } else if (method === 'POST' && pathname === `${PREFIX}/models/test`) {
       const body = await readBody(req)
-      if (stores.settings.get().enabled === false) throw fail(503, '推理服务已暂停，请先在服务设置中启用')
-      if (typeof body.model !== 'string' || body.model.length > 300) throw fail(400, '请选择有效模型')
+      if (stores.settings.get().enabled === false) throw fail(503, msg(req, '推理服务已暂停，请先在服务设置中启用', 'Inference service paused; enable it in settings first'))
+      if (typeof body.model !== 'string' || body.model.length > 300) throw fail(400, msg(req, '请选择有效模型', 'Select a valid model'))
       const controller = new AbortController()
       const abort = () => controller.abort()
       res.once('close', abort)
@@ -691,21 +885,31 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
         const result = await runtime.testModel(body.model, undefined, { signal: controller.signal })
         if (!controller.signal.aborted) json(res, 200, result)
       } catch (error) {
-        if (!controller.signal.aborted) throw fail(error.status === 404 ? 404 : error.code === 'TIMEOUT' ? 504 : 502, String(error.message ?? '模型测试失败'))
+        if (!controller.signal.aborted) throw fail(error.status === 404 ? 404 : error.code === 'TIMEOUT' ? 504 : 502, String(error.message ?? msg(req, '模型测试失败', 'Model test failed')))
       } finally {
         res.removeListener('close', abort)
       }
-    } else throw fail(404, '管理接口不存在')
+    } else throw fail(404, msg(req, '管理接口不存在', 'Management endpoint not found'))
   }
 
   return {
     setPort(port) { cookieName = `ofm_management_${port}` },
     get bootstrapFragment() { return bootstrap === null ? '' : `#login=${bootstrap.token}` },
+    // In-process capability for the desktop parent's private stdin channel.
+    // Never route this operation over HTTP: it replaces only the one-time
+    // login link, without extending or persisting any management session.
+    mintBootstrap() {
+      if (closed) throw new Error('Management service is closed')
+      bootstrap = { token: crypto.randomBytes(32).toString('base64url'), until: Date.now() + BOOTSTRAP_MS }
+      return `#login=${bootstrap.token}`
+    },
     async handleRequest(req, res) {
       const pathname = new URL(req.url ?? '/', 'http://localhost').pathname
       const asset = assets.get(pathname)
       const isApi = pathname === PREFIX || pathname.startsWith(`${PREFIX}/`)
       const pageAsset = ['GET', 'HEAD'].includes(req.method) && pluginAssetPath(pathname)
+      const enginePluginAsset = ['GET', 'HEAD'].includes(req.method) && /^\/api\/management\/engine\/ui\/_magpie\/plugin\/[a-f0-9]{32}\/[^?]+$/.test(pathname)
+      const nativePageAsset = ['GET', 'HEAD'].includes(req.method) && pathname.startsWith(`${PREFIX}/native/`) && isCandidatePageResource(pathname.slice(`${PREFIX}/native/`.length))
       if (!asset && !isApi) return false
       // 不接受插件专用 dsh-app Referer；独立管理只允许本页面的 HTTP 来源。
       const referer = req.headers.referer
@@ -713,22 +917,34 @@ export function createManagement({ stores, runtime, channels, eac, subscriptions
       const malformedSource = [referer, origin].some(value => value !== undefined && (
         typeof value !== 'string' || !value.startsWith('http://')
       ))
-      if (closed || !cookieName) json(res, 503, { error: '服务正在停止或启动' })
+      if (closed || !cookieName) json(res, 503, { error: msg(req, '服务正在停止或启动', 'Service is stopping or starting') })
       // A page asset is a capability URL: the sandboxed iframe has an opaque
       // origin and sends no session. It must be decided before both the
       // same-site source fence and the session check.
       else if (pageAsset) servePluginAsset(req, res, pathname)
-      else if (malformedSource || structuralRejection(req) !== undefined) json(res, 403, { error: '管理接口仅允许本机同源访问' })
+      else if (nativePageAsset) await serveCandidateRpc(nativeCandidate, req, res, pathname.slice(`${PREFIX}/native/`.length))
+      else if (enginePluginAsset) {
+        try { await route(req, res, pathname) } catch (error) {
+          if (!res.destroyed && !res.headersSent) { const failure = workbenchHttpFailure(error); json(res, failure.status, { error: failure.error }) }
+        }
+      }
+      else if (malformedSource || structuralRejection(req) !== undefined) json(res, 403, { error: msg(req, '管理接口仅允许本机同源访问', 'Management API allows only same-origin local access') })
       else if (asset) {
-        if (req.method !== 'GET' && req.method !== 'HEAD') json(res, 405, { error: '资源仅支持 GET 或 HEAD' })
+        if (req.method !== 'GET' && req.method !== 'HEAD') json(res, 405, { error: msg(req, '资源仅支持 GET 或 HEAD', 'Resource supports only GET or HEAD') })
         else {
           res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': asset.type })
           res.end(req.method === 'HEAD' ? undefined : asset.body)
         }
       } else {
         try { await route(req, res, pathname) } catch (error) {
+          if (pathname === `${PREFIX}/engine/optional` || pathname.startsWith(`${PREFIX}/engine/optional/`) || optionalWorkbench && (
+            pathname === `${PREFIX}/engine/start` || pathname === `${PREFIX}/engine/refresh` || pathname.startsWith(`${PREFIX}/engine/ui`)
+          )) {
+            if (!res.destroyed && !res.headersSent) { const failure = workbenchHttpFailure(error); json(res, failure.status, { error: failure.error }) }
+            return true
+          }
           if (!res.destroyed && !res.headersSent) json(res, error.statusCode ?? 500, {
-            error: error.statusCode ? error.message : '管理操作失败，请查看服务日志',
+            error: error.statusCode ? (langOf(req) === 'en' ? error.en ?? error.message : error.message) : msg(req, '管理操作失败，请查看服务日志', 'Management operation failed; check service logs'),
           })
         }
       }

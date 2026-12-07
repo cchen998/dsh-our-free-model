@@ -155,6 +155,12 @@ export function dayKey(at = Date.now()) {
   return `${y}-${m}-${d}`
 }
 
+export const VISIBILITY_LANES = Object.freeze([
+  'free', 'kilo', 'eac', 'aggregate', 'subscription', 'combo', 'account', 'extension',
+])
+const VISIBILITY_LANE_ORDER = new Map(VISIBILITY_LANES.map((lane, index) => [lane, index]))
+const VISIBILITY_LANE_SET = new Set(VISIBILITY_LANES)
+
 export const SETTINGS_INITIAL = {
   version: 1,
   /** Master switch: when off the routes stay registered but serve nothing. */
@@ -174,17 +180,39 @@ export const SETTINGS_INITIAL = {
   hiddenModelIds: [],
   hideFreeModels: false,
   hideEacModels: false,
+  /** Optional bulk rule layered over the legacy exact/group rules. In
+   *  allowlist mode an unselected row stays advertised only if no other
+   *  visibility rule hides it. */
+  visibilityPolicy: {
+    mode: 'blocklist',
+    hiddenLanes: [],
+    visibleIds: [],
+  },
   /** Minutes between background catalog refreshes. Automatic availability
    *  probing is disabled by owner policy; only the manual reprobe button sends
    *  probe requests. Since 2.8.1 this cadence also cannot re-fetch the listing
    *  more often than once a listing window (see src/core/runtime.js). */
   probeIntervalMinutes: 15,
-  /** The OpenCode lane's own proxy exit (issue #708's method): when set, this
-   *  lane's requests dial through it instead of the process's global egress,
-   *  which is how a burned per-IP quota window is left behind. Empty means the
-   *  global outlet when one runs, then the HTTP(S)_PROXY environment, then
-   *  direct. Never auto-rotated — the address is the user's own. */
-  freeLane: { proxyUrl: '' },
+  /**
+   * The OpenCode lane's own exit pool (issue #708's method).
+   *
+   * The free tier's usage ceiling is counted per egress IP, so moving this
+   * lane's requests through another exit is the one lever that moves the
+   * counter. One address is not enough: a burned IP answers with a multi-hour
+   * `Retry-After`, and the lane needs somewhere to go within the same turn.
+   *
+   *   `proxies`  one address per entry; `http`/`https`/`socks5`/`socks5h`, and
+   *              a `#pool` (or `pool+`) suffix marks a rotating pool endpoint
+   *              that is never cooled. Empty means the global outlet when one
+   *              runs, then the HTTP(S)_PROXY environment, then direct.
+   *   `maxTries` how many distinct exits one request may walk.
+   *
+   * `proxyUrl` is the pre-pool single-address field, kept so an older settings
+   * file still works: it is folded into `proxies` when the list is empty.
+   * Nothing here rotates on its own — an exit is skipped only after the upstream
+   * said that exit is spent.
+   */
+  freeLane: { proxies: [], proxyUrl: '', maxTries: 3 },
   /** Serve the OpenAI-compatible forward listener for other local harnesses. */
   forward: {
     enabled: false,
@@ -198,7 +226,7 @@ export const SETTINGS_INITIAL = {
    *  spawns a local mihomo that load-balances a Clash subscription; `mode:
    *  'client'` dials one http/https/socks5/socks5h URL directly. Off by
    *  default — requests go straight out until this is turned on. */
-  egress: { enabled: false, mode: 'subscription', url: '', mihomoPath: '' },
+  egress: { enabled: false, mode: 'subscription', url: '', mihomoPath: '', subscriptionIntervalSeconds: 86400 },
   /** Expose the absorbed channels' OpenAI gateway (the pack's loopback
    *  listener) to other machines under this plugin's own key. Off by default:
    *  a LAN listener is a door, and doors stay shut until asked for. */
@@ -217,6 +245,11 @@ export const SETTINGS_INITIAL = {
     enabled: true,
     rtk: true,
     prompts: { caveman: 'off', ponytail: 'off' },
+    /** Headroom compresses the whole transcript through an external service
+     *  (`headroom`, default http://localhost:8787) — the one saver this plugin
+     *  does not carry in-process, so it ships off and fails open: a proxy that
+     *  is down, slow or malformed costs the request nothing but its savings. */
+    headroom: { enabled: false, url: '', compressUserMessages: false, timeoutMs: 3000 },
   },
   /** The aggregate lane: third-party providers reached with the user's own key.
    *  Keys live in this 0600 file, never in a shared settings document, and the
@@ -295,12 +328,28 @@ export const SETTINGS_INITIAL = {
 const validHiddenModelId = value => typeof value === 'string' && value.length > 0
   && value.length <= 300 && value === value.trim() && !/[\u0000-\u001f\u007f]/.test(value)
 
+const normalizedIds = value => [...new Set((Array.isArray(value) ? value : [])
+  .filter(validHiddenModelId))].slice(0, 1000)
+
+const normalizedLanes = value => [...new Set((Array.isArray(value) ? value : [])
+  .filter(lane => VISIBILITY_LANE_SET.has(lane)))]
+  .sort((left, right) => VISIBILITY_LANE_ORDER.get(left) - VISIBILITY_LANE_ORDER.get(right))
+
+export function normalizeVisibilityPolicy(value) {
+  return {
+    mode: value?.mode === 'allowlist' ? 'allowlist' : 'blocklist',
+    hiddenLanes: normalizedLanes(value?.hiddenLanes),
+    visibleIds: normalizedIds(value?.visibleIds),
+  }
+}
+
 export function publicModelVisibility(settings) {
   return {
     hiddenModelIds: [...new Set((Array.isArray(settings?.hiddenModelIds) ? settings.hiddenModelIds : [])
       .filter(validHiddenModelId))].slice(0, 1000),
     hideFreeModels: settings?.hideFreeModels === true,
     hideEacModels: settings?.hideEacModels === true,
+    visibilityPolicy: normalizeVisibilityPolicy(settings?.visibilityPolicy),
   }
 }
 
@@ -320,14 +369,131 @@ export function validateModelVisibility(patch) {
     }
     result[key] = Array.isArray(value) ? [...new Set(value)] : value
   }
+  if (Object.hasOwn(patch, 'visibilityPolicy')) {
+    const policy = patch.visibilityPolicy
+    if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) {
+      throw Object.assign(new TypeError('visibilityPolicy must be a JSON object'), { statusCode: 400 })
+    }
+    for (const key of Object.keys(policy)) {
+      if (!['mode', 'hiddenLanes', 'visibleIds'].includes(key)) {
+        throw Object.assign(new TypeError(`unknown visibilityPolicy field "${key}"`), { statusCode: 400 })
+      }
+    }
+    if (Object.hasOwn(policy, 'mode') && !['blocklist', 'allowlist'].includes(policy.mode)) {
+      throw Object.assign(new TypeError('visibilityPolicy.mode must be "blocklist" or "allowlist"'), { statusCode: 400 })
+    }
+    if (Object.hasOwn(policy, 'hiddenLanes')
+      && (!Array.isArray(policy.hiddenLanes) || policy.hiddenLanes.some(lane => !VISIBILITY_LANE_SET.has(lane)))) {
+      throw Object.assign(new TypeError(`visibilityPolicy.hiddenLanes must contain only ${VISIBILITY_LANES.join(', ')}`), { statusCode: 400 })
+    }
+    if (Object.hasOwn(policy, 'visibleIds')
+      && (!Array.isArray(policy.visibleIds) || policy.visibleIds.length > 1000 || policy.visibleIds.some(id => !validHiddenModelId(id)))) {
+      throw Object.assign(new TypeError('visibilityPolicy.visibleIds must be an array of at most 1000 nonempty model ids (up to 300 characters each)'), { statusCode: 400 })
+    }
+    result.visibilityPolicy = normalizeVisibilityPolicy(policy)
+  }
   return result
 }
 
-export function isModelHidden(entry, settings) {
-  return (Array.isArray(settings?.hiddenModelIds) && settings.hiddenModelIds.includes(entry.id))
-    || (settings?.hideFreeModels === true && (!entry.channel || entry.channel === 'anonymous' || entry.channel === 'kilo'
+/**
+ * Build one lookup index from a settings snapshot and the directory's family
+ * map. Stored ids are deduplicated in their original order. Only ids the
+ * directory has qualified enter a family bucket; every stored id remains
+ * available for exact matching, including rows absent from the current catalog.
+ */
+export function buildModelVisibility(settings, familyKeysById = new Map()) {
+  const storedIds = new Set()
+  const familyKeys = familyKeysById !== null && typeof familyKeysById?.get === 'function' ? familyKeysById : new Map()
+  const hiddenIdsByFamily = new Map()
+  const visibleIds = new Set()
+  const visibleIdsByFamily = new Map()
+  const policy = normalizeVisibilityPolicy(settings?.visibilityPolicy)
+  for (const id of Array.isArray(settings?.hiddenModelIds) ? settings.hiddenModelIds : []) {
+    if (!validHiddenModelId(id) || storedIds.has(id)) continue
+    storedIds.add(id)
+    const family = familyKeys.get(id)
+    if (family === null || family === undefined) continue
+    const ids = hiddenIdsByFamily.get(family) ?? []
+    ids.push(id)
+    hiddenIdsByFamily.set(family, ids)
+  }
+  for (const id of policy.visibleIds) {
+    if (visibleIds.has(id)) continue
+    visibleIds.add(id)
+    const family = familyKeys.get(id)
+    if (family === null || family === undefined) continue
+    const ids = visibleIdsByFamily.get(family) ?? []
+    ids.push(id)
+    visibleIdsByFamily.set(family, ids)
+  }
+  return {
+    storedIds, familyKeysById: familyKeys, hiddenIdsByFamily,
+    policy, hiddenLanes: new Set(policy.hiddenLanes),
+    visibleIds, visibleIdsByFamily,
+  }
+}
+
+/** Stored hidden ids belonging to this row, never the whole settings array. */
+export function hiddenIdsFor(entry, visibility) {
+  const id = typeof entry?.id === 'string' ? entry.id : ''
+  if (id === '' || !(visibility?.storedIds instanceof Set)) return []
+  const family = visibility.familyKeysById?.get(id)
+  if (family !== null && family !== undefined) {
+    return [...(visibility.hiddenIdsByFamily?.get(family) ?? [])]
+  }
+  return visibility.storedIds.has(id) ? [id] : []
+}
+
+/** Stored allowlist ids belonging to this row, never the whole settings array. */
+export function visibleIdsFor(entry, visibility) {
+  const id = typeof entry?.id === 'string' ? entry.id : ''
+  const policy = visibility?.policy ?? normalizeVisibilityPolicy(visibility?.visibilityPolicy)
+  if (id === '' || policy.mode !== 'allowlist') return []
+  const family = visibility?.familyKeysById?.get(id)
+  if (family !== null && family !== undefined) {
+    return [...(visibility?.visibleIdsByFamily?.get(family) ?? [])]
+  }
+  if (visibility?.visibleIds instanceof Set) return visibility.visibleIds.has(id) ? [id] : []
+  return policy.visibleIds.includes(id) ? [id] : []
+}
+
+/** The closed lane used by bulk visibility controls. Arbitrary providers stay unclassified. */
+export function visibilityLaneOf(entry) {
+  if (entry?.accountChannel === true) return 'account'
+  if (!entry?.channel || entry.channel === 'anonymous' || entry.channel === 'free') return 'free'
+  return VISIBILITY_LANE_SET.has(entry.channel) ? entry.channel : ''
+}
+
+/** Does one of the two group switches hide this row, independently of saved ids? */
+export function isModelHiddenByGroup(entry, settings) {
+  return (settings?.hideFreeModels === true && (!entry?.channel || entry.channel === 'anonymous' || entry.channel === 'kilo'
       || (entry.channel === 'combo' && Array.isArray(entry.lanes) && entry.lanes.length > 0 && entry.lanes.every(lane => lane === 'free'))))
-    || (settings?.hideEacModels === true && entry.channel === 'eac')
+    || (settings?.hideEacModels === true && entry?.channel === 'eac')
+}
+
+/** Does the bulk lane policy hide this row? */
+export function isModelHiddenByLane(entry, settingsOrVisibility) {
+  const lane = visibilityLaneOf(entry)
+  if (lane === '') return false
+  const hiddenLanes = settingsOrVisibility?.hiddenLanes instanceof Set
+    ? settingsOrVisibility.hiddenLanes
+    : new Set(normalizeVisibilityPolicy(settingsOrVisibility?.visibilityPolicy).hiddenLanes)
+  return hiddenLanes.has(lane)
+}
+
+/** In allowlist mode, a row is hidden unless its exact/family id is selected. */
+export function isModelHiddenByAllowlist(entry, settingsOrVisibility) {
+  const policy = settingsOrVisibility?.policy
+    ?? normalizeVisibilityPolicy(settingsOrVisibility?.visibilityPolicy)
+  return policy.mode === 'allowlist' && visibleIdsFor(entry, settingsOrVisibility).length === 0
+}
+
+export function isModelHidden(entry, settings, visibility) {
+  const index = visibility ?? buildModelVisibility(settings)
+  return hiddenIdsFor(entry, index).length > 0
+    || isModelHiddenByGroup(entry, settings)
+    || isModelHiddenByLane(entry, index)
+    || isModelHiddenByAllowlist(entry, index)
 }
 
 export const STATS_INITIAL = {
@@ -339,8 +505,14 @@ export const STATS_INITIAL = {
   samples: [],
   logical: { turns: 0, failed: 0, recovered: 0, models: {} },
   /** Lifetime token-saver totals; `calls` counts every request the pipeline ran
-   *  on, including the ones where nothing was compressible. */
-  savings: { bytesBefore: 0, bytesAfter: 0, saved: 0, blocks: 0, calls: 0, promptCalls: 0 },
+   *  on, including the ones where nothing was compressible. `headroomSaved` is
+   *  the external compressor's own token estimate, in its unit, and phantom
+   *  rounds (a reported saving the body does not show) are counted but not
+   *  credited. */
+  savings: {
+    bytesBefore: 0, bytesAfter: 0, saved: 0, blocks: 0, calls: 0, promptCalls: 0,
+    headroomSaved: 0, headroomCalls: 0, headroomPhantom: 0,
+  },
 }
 
 /**
@@ -397,12 +569,26 @@ export function recordUsage(stats, record) {
       cacheRead: previous.cacheRead + record.cacheRead,
       calls: previous.calls + 1,
       failed: previous.failed + (record.ok ? 0 : 1),
+      cacheWrite: (previous.cacheWrite ?? 0) + (record.cacheWrite ?? 0),
+      unknownTokenCalls: (previous.unknownTokenCalls ?? previous.calls ?? 0) + (record.noUsage === true ? 1 : 0),
+      unknownCostCalls: (previous.unknownCostCalls ?? previous.calls ?? 0) + 1,
       ttftMs: previous.ttftMs + (ttftMs ?? 0),
       ttftSamples: previous.ttftSamples + (ttftMs === undefined ? 0 : 1),
       decodeMs: previous.decodeMs + measured.decodeMs,
       decodeTokens: previous.decodeTokens + (measured.measurable ? record.decodeTokens : 0),
     }
     days[day] = { ...bucket, models: perModel, total: bucket.total + record.input + record.output }
+    if (record.accountRef && ['packageId', 'providerId', 'accountId'].every(key => typeof record.accountRef[key] === 'string')) {
+      const accountRef = Object.fromEntries(['packageId', 'providerId', 'accountId'].map(key => [key, record.accountRef[key]]))
+      const key = JSON.stringify(accountRef), accountModels = { ...(bucket.accountModels ?? {}) }, account = accountModels[key] ?? { accountRef, models: {} }, old = account.models[record.model] ?? {}
+      accountModels[key] = { accountRef, models: { ...account.models, [record.model]: {
+        input: (old.input ?? 0) + record.input, output: (old.output ?? 0) + record.output,
+        cacheRead: (old.cacheRead ?? 0) + (record.cacheRead ?? 0), cacheWrite: (old.cacheWrite ?? 0) + (record.cacheWrite ?? 0),
+        calls: (old.calls ?? 0) + 1, failed: (old.failed ?? 0) + (record.ok === true ? 0 : 1),
+        unknownTokenCalls: (old.unknownTokenCalls ?? old.calls ?? 0) + (record.noUsage === true ? 1 : 0), unknownCostCalls: (old.unknownCostCalls ?? old.calls ?? 0) + 1,
+      } } }
+      days[day].accountModels = accountModels
+    }
     const models = { ...(state.models ?? {}) }
     const lifetime = models[record.model] ?? {
       input: 0, output: 0, reasoning: 0, cacheRead: 0, calls: 0, failed: 0,
@@ -466,7 +652,10 @@ export function recordUsage(stats, record) {
  * having to guess between `undefined` and zero.
  */
 export function accumulateSavings(total, savings) {
-  const base = total ?? { bytesBefore: 0, bytesAfter: 0, saved: 0, blocks: 0, calls: 0, promptCalls: 0 }
+  const base = total ?? {
+    bytesBefore: 0, bytesAfter: 0, saved: 0, blocks: 0, calls: 0, promptCalls: 0,
+    headroomSaved: 0, headroomCalls: 0, headroomPhantom: 0,
+  }
   const saved = Number(savings?.saved) || 0
   return {
     bytesBefore: (Number(base.bytesBefore) || 0) + (Number(savings?.bytesBefore) || 0),
@@ -475,6 +664,14 @@ export function accumulateSavings(total, savings) {
     blocks: (Number(base.blocks) || 0) + (Number(savings?.blocks) || 0),
     calls: (Number(base.calls) || 0) + 1,
     promptCalls: (Number(base.promptCalls) || 0) + (Array.isArray(savings?.prompt) && savings.prompt.length > 0 ? 1 : 0),
+    // Headroom's numbers are the proxy's own token estimate, so they are summed
+    // in their own unit and never merged into the byte counters above. Phantom
+    // rounds are counted separately: the panel shows them as measured-but-not-
+    // credited rather than silently dropping the call.
+    headroomSaved: (Number(base.headroomSaved) || 0)
+      + (savings?.headroom?.phantom === true ? 0 : Number(savings?.headroom?.saved) || 0),
+    headroomCalls: (Number(base.headroomCalls) || 0) + (savings?.headroom?.applied === true ? 1 : 0),
+    headroomPhantom: (Number(base.headroomPhantom) || 0) + (savings?.headroom?.phantom === true ? 1 : 0),
   }
 }
 
@@ -568,7 +765,10 @@ export function migrateStats(value) {
     // history at all. Zeroes are the honest reading: those calls really did ship
     // uncompressed bodies, so back-filling a number would invent a saving that
     // never happened.
-    savings: value?.savings ?? { bytesBefore: 0, bytesAfter: 0, saved: 0, blocks: 0, calls: 0, promptCalls: 0 },
+    savings: value?.savings ?? {
+      bytesBefore: 0, bytesAfter: 0, saved: 0, blocks: 0, calls: 0, promptCalls: 0,
+      headroomSaved: 0, headroomCalls: 0, headroomPhantom: 0,
+    },
     failedRequests: version >= 3 && Number.isSafeInteger(value?.failedRequests) ? value.failedRequests : failedRequests,
     failedRequestsEstimated: version >= 3 && Number.isSafeInteger(value?.failedRequests) ? value.failedRequestsEstimated === true : true,
     logical: version >= 3 && value?.logical !== undefined ? value.logical : {

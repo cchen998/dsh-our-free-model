@@ -30,8 +30,11 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
+import https from 'node:https'
 import os from 'node:os'
 import path from 'node:path'
+import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
 
 let failures = 0
 const check = (name, actual, expected) => {
@@ -102,7 +105,7 @@ function makeGithubStub() {
 async function startGateway(github, patch = {}, upstreamPort = relay.port) {
   // `__dir` reuses a previous instance's directory (same users.json): that is
   // how the restart-persistence contract further down is tested.
-  const { __dir: reuseDir, ...rest } = patch
+  const { __dir: reuseDir, __now: authNow, ...rest } = patch
   const dir = reuseDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'eac-auth-'))
   const env = {
     UPSTREAM_URL: `http://127.0.0.1:${upstreamPort}/v1`,
@@ -124,7 +127,7 @@ async function startGateway(github, patch = {}, upstreamPort = relay.port) {
     LOG_SALT: 'auth-test-salt',
     ...rest,
   }
-  const server = createGatewayServer(env, { authFetch: github.impl })
+  const server = createGatewayServer(env, { authFetch: github.impl, authNow })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   return { server, dir, base: `http://127.0.0.1:${server.address().port}/eac` }
 }
@@ -178,15 +181,60 @@ relay.port = relay.server.address().port
   check('an aborted signal rejects the call', /abort/i.test(aborted), true)
 }
 
+// ── 0c. the shipped root CA is pinned to the EAC HTTPS request ───────────────
+// The replacement gateway is an IP literal behind Caddy's private 2026 ECC
+// root. Trust must travel as a per-request `ca`, not as a process-wide
+// NODE_EXTRA_CA_CERTS, and a missing anchor must fail closed.
+{
+  const { loadEacRootCa, lane } = await import('../src/eac.js')
+  const expected = '9B:68:F3:19:32:19:0F:93:29:27:6E:86:9D:52:9F:BB:18:08:AA:E4:E5:A7:A0:A7:FB:83:15:81:94:88:6D:28'
+  const certificate = new crypto.X509Certificate(loadEacRootCa())
+  check('the shipped EAC root is the pinned CA, not a leaf', [certificate.fingerprint256, certificate.ca], [expected, true])
+  let missing = 'no error'
+  try { loadEacRootCa(new URL('./missing-eac-root-ca.crt', import.meta.url)) } catch (error) { missing = String(error?.message ?? error) }
+  check('a missing trust store fails closed with a readable message', /trust store missing/.test(missing), true)
+
+  const original = https.request
+  const seen = []
+  lane.fetch = null
+  lane.proxy = null
+  https.request = (options, callback) => {
+    seen.push(options)
+    const request = new EventEmitter()
+    request.write = () => {}
+    request.destroy = () => {}
+    request.end = () => {
+      const response = new Readable({ read() { this.push(null) } })
+      response.statusCode = 200
+      response.headers = { 'content-type': 'application/json' }
+      callback(response)
+    }
+    return request
+  }
+  try {
+    await fetchSealedListing({ mode: 'worker', base: 'https://202.189.51.40/eac/v1', signingSecret: SIGNING })
+  } finally {
+    https.request = original
+    lane.proxy = undefined
+  }
+  const options = seen.at(-1) ?? {}
+  const roots = Array.isArray(options.ca) ? options.ca : []
+  check('the EAC HTTPS request carries the pinned root CA', roots.some(entry => {
+    try { return new crypto.X509Certificate(entry).fingerprint256 === expected } catch { return false }
+  }), true)
+  check('the request never disables certificate verification', options.rejectUnauthorized, undefined)
+}
+
 // ── 1. the OAuth surface ─────────────────────────────────────────────────────
 const github = makeGithubStub()
-const primary = await startGateway(github, { REQUIRE_USER_TOKEN: '1' })
+let clockOffset = 0
+const primary = await startGateway(github, { REQUIRE_USER_TOKEN: '1', __now: () => Date.now() + clockOffset })
 try {
   const started = await get(`${primary.base}/auth/github/start?link=${'a'.repeat(32)}`)
   const location = started.headers.get('location') ?? ''
   const authorize = new URL(location)
   check('start redirects to GitHub', [started.status, authorize.origin + authorize.pathname], [302, 'https://github.com/login/oauth/authorize'])
-  check('with the configured client id and scope', [authorize.searchParams.get('client_id'), authorize.searchParams.get('scope')], ['client-test-id', 'read:user'])
+  check('with the configured client id and scope', [authorize.searchParams.get('client_id'), authorize.searchParams.get('scope')], ['client-test-id', 'read:user offline_access'])
   check('and the exact registered callback', authorize.searchParams.get('redirect_uri'), 'https://gateway.example/eac/auth/github/callback')
   check('and a state that is not the link itself', authorize.searchParams.get('state') !== 'a'.repeat(32) && authorize.searchParams.get('state').includes('.'), true)
 
@@ -292,6 +340,9 @@ try {
   github.state.fail = null
   github.state.fatal = true
   await primary.server.authGate.recheckUser('4242', true)
+  check('transient recheck cooldown preserves the previous verdict', primary.server.authGate.check(token2).ok, true)
+  clockOffset += 61_000
+  await primary.server.authGate.recheckUser('4242', true)
   const afterFatal = await post(`${primary.base}/v1/chat/completions`, { ...signedHeaders('POST', chatPath, chatBody), 'x-ofm-user': token2 }, chatBody)
   check('a revoked GitHub authorization ends access', [afterFatal.status, (await afterFatal.json()).error?.reason], [401, 'unstarred'])
 } finally {
@@ -307,7 +358,7 @@ try {
   const authorize = async link => {
     const start = await get(`${retained.base}/auth/github/start?link=${link}`)
     const state = new URL(start.headers.get('location')).searchParams.get('state')
-    await get(`${retained.base}/auth/github/callback?code=retained&state=${encodeURIComponent(state)}`)
+    await get(`${retained.base}/auth/github/callback?code=${crypto.randomUUID()}&state=${encodeURIComponent(state)}`)
     return (await get(`${retained.base}/auth/poll?link=${link}&retain=1`)).json()
   }
   try {
@@ -548,7 +599,60 @@ try {
   }
 }
 
+// ── 9. auth rate-limiter resists spoofed forwarded headers ───────────────────
+{
+  const githubRate = makeGithubStub()
+  const rateGw = await startGateway(githubRate, {})
+  try {
+    let lastStatus = 0
+    for (let i = 1; i <= 31; i += 1) {
+      const response = await get(`${rateGw.base}/auth/status`, { 'x-forwarded-for': `10.4.0.${i}, 203.0.113.44` })
+      lastStatus = response.status
+    }
+    check('auth rate limit trips on the 31st request despite spoofed left X-Forwarded-For', lastStatus, 429)
+
+    // Direct connection from a non-loopback peer must ignore X-Forwarded-For entirely.
+    let directStatus = 0
+    const statusUrl = new URL('http://127.0.0.1/eac/auth/status')
+    for (let i = 1; i <= 31; i += 1) {
+      const fakeReq = {
+        method: 'GET',
+        headers: { 'x-forwarded-for': `198.51.100.${i}` },
+        socket: { remoteAddress: '198.51.100.7' },
+      }
+      const fakeRes = {
+        writeHead(status) { directStatus = status },
+        end() {},
+      }
+      rateGw.server.authGate.handle(fakeReq, fakeRes, statusUrl)
+    }
+    check('untrusted non-loopback peer cannot spoof X-Forwarded-For on auth routes', directStatus, 429)
+
+    // Unit edge checks for createClientIpResolver options.
+    const { createClientIpResolver } = await import('../worker/auth-github.mjs')
+    const customProxy = createClientIpResolver({ TRUSTED_PROXIES: '10.0.0.5', TRUST_CF_CONNECTING_IP: '1' })
+    check('TRUSTED_PROXIES + TRUST_CF_CONNECTING_IP honors CF-Connecting-IP from listed proxy',
+      customProxy({ socket: { remoteAddress: '::ffff:10.0.0.5' }, headers: { 'cf-connecting-ip': '203.0.113.77', 'x-forwarded-for': '198.51.100.1' } }),
+      '203.0.113.77')
+    check('TRUSTED_PROXIES still rejects forwarded headers from unlisted peers',
+      customProxy({ socket: { remoteAddress: '10.0.0.6' }, headers: { 'cf-connecting-ip': '203.0.113.77', 'x-forwarded-for': '198.51.100.1' } }),
+      '10.0.0.6')
+    const defaultResolver = createClientIpResolver({ TRUST_PROXY_HOPS: 'not-a-number' })
+    check('invalid TRUST_PROXY_HOPS falls back to 1 hop from the right and handles array headers',
+      defaultResolver({ socket: { remoteAddress: '::ffff:127.0.0.1' }, headers: { 'x-forwarded-for': ['10.0.0.1', '203.0.113.88'] } }),
+      '203.0.113.88')
+    const threeHops = createClientIpResolver({ TRUST_PROXY_HOPS: '3' })
+    check('hops larger than X-Forwarded-For length clamps to the leftmost forwarded entry',
+      threeHops({ socket: { remoteAddress: '127.0.0.1' }, headers: { 'x-forwarded-for': '203.0.113.99' } }),
+      '203.0.113.99')
+  } finally {
+    rateGw.server.authGate.close()
+    await new Promise(resolve => rateGw.server.close(resolve))
+  }
+}
+
 resetAnalytics()
 await new Promise(resolve => relay.server.close(resolve))
+await import('./eac-callback-test.mjs')
 console.log(failures === 0 ? '\neac-auth-test: all checks passed' : `\neac-auth-test: ${failures} check(s) FAILED`)
 process.exit(failures === 0 ? 0 : 1)

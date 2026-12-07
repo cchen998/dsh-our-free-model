@@ -25,6 +25,7 @@ x-ofm-signature: hex(HMAC-SHA256(secret, "<ts>\n<METHOD>\n<path>\n<hex(sha256(bo
 
 - `CONCURRENCY_PER_IP=5` —— 单 IP 并发上限（只对对话转发计数，超限 429）。默认 5：一条 LLM 流会占住一个上游连接几十秒到几分钟，免费中继撑不住大户并发冲顶，20 的旧默认让单 IP 就能打满上游连接池、拖垮整机（连面板都登不进去的现场就是它）；
 - `RATE_LIMIT_PER_MINUTE=60` / `RATE_LIMIT_PER_DAY=1000` —— 单 IP 频率与日额度；
+- `TRUST_PROXY_HOPS=1` / `TRUSTED_PROXIES` / `TRUST_CF_CONNECTING_IP=0` —— 反向代理真实 IP 提取规则：默认仅对本机回环反代（或 `TRUSTED_PROXIES` 明确列出的代理 IP）采信转发头，并从 `X-Forwarded-For` **右侧**按 `TRUST_PROXY_HOPS` 取值（单层 Nginx 默认 `1`，Cloudflare + Nginx 两层反代可设为 `2` 或开启 `TRUST_CF_CONNECTING_IP=1`；无反代直连设为 `0`），防止客户端伪造左侧 `X-Forwarded-For` 或 `CF-Connecting-IP` 绕过限流与并发上限；
 - `POOL_PRESSURE_BUSY=30` / `POOL_PRESSURE_OVER=80` —— 全局进行中并发的负载判定阈值（0 关闭）：快照据此向插件设置页的号池面板报告「繁忙/过载」，事件循环平均延迟 ≥100ms/≥300ms 也会强制升级判定。按你服务器的实际承压调；
 - `ADMIN_TOKEN=<随机串>` —— 管理看板令牌。设置后浏览器打开 `https://<网关域名>/eac/stats?t=<ADMIN_TOKEN>`：请求热力图（星期×小时）、72 小时请求曲线、按 IP 与按模型的 Token 消耗扇形图、每 IP 明细表（请求数、频率、Token、拒绝数、并发峰值）。看板 30 秒自动刷新，统计数据落盘 `stats.json`（重启不丢），IP 以盐值哈希存储、非可逆。
 
@@ -63,6 +64,10 @@ New API 面板本身不按 IP 记账，这些视图由网关提供。Cloudflare 
 - 网关自带一个授权页（`{mount}/auth/github/start|callback|recheck`）与插件用的 JSON 接口（`{mount}/auth/poll`、`{mount}/auth/status`、`{mount}/auth/logout`、`{mount}/auth/ack`），全部挂在 `{mount}/auth/*` 下，nginx 现有的 `/eac/` 反代直接透传，**不需要改 nginx**。若站点 WAF 拦截，只需在该站点 URL 白名单里放行 `/eac/auth/*`。
 - **GitHub 出网走 `node:https`，不是全局 fetch**——实测本机部署的服务器上 undici（全局 fetch）对 GitHub 一律 `UND_ERR_CONNECT_TIMEOUT`，而同一台机器 `node:https` 毫秒级拿到应答（403/404 都是 GitHub 的真实回复）。`auth-github.mjs` 里的 `nodeFetch` 就是为此存在，换服务器也不需要改配置；离线套件用注入的桩，不受影响。
 - 看板 `/stats-data` 的 `auth` 字段报告已授权 / 已知 / 待领取数量与强制开关状态。
+
+授权码每次只提交一次。网关在请求 GitHub 前把领取记录写入用户存储。换码结果不确定时，页面会提示从插件重新发起登录；已换码后，用户信息或 Star 查询遇到 GitHub 限流时，网关按 `Retry-After` 和剩余额度重置时间返回等待秒数。在登录链接有效期内刷新可继续查询，重启后也可恢复。错误页上的 `EAC-…` 关联编号对应网关日志里的 `reference`，排查时提供编号即可。
+
+部署 Node 网关时，`auth-github.mjs` 和 `oauth-governor.mjs` 需要一并更新，保留现有 `users.json`、存储密钥和单实例配置。旧用户表在首次写入时增加短期回调记录；GitHub 访问令牌和续期令牌均加密存储。
 
 新版插件使用 `/auth/poll?link=...&retain=1` 领取，确认本机已保存后以 `x-ofm-user` 调用 `POST /auth/ack?link=...`。网关在确认前保留令牌最多 15 分钟，响应丢失可以重领；旧插件继续幂等领取，新插件也兼容没有 ACK 的网关。待领取令牌沿用上游实现加密保存在 users.json 中，同一存储与密钥下重启仍可领取；旧版一次领取且不持久化的网关不能保证重领。升级请避开正在授权的会话，并保持以下单实例配置。
 
@@ -129,7 +134,7 @@ New API 面板本身不按 IP 记账，这些视图由网关提供。Cloudflare 
 前提：服务器装了宝塔面板（Linux 版），有一个能解析到这台服务器的域名（比如在 DNS 服务商给 `eac.你的域名` 加一条 A 记录指向服务器 IP）。
 
 1. **装 Node**：宝塔 → 软件商店 → 搜索「Node.js版本管理器」→ 安装，再在其中安装 Node 20 或 22（LTS）。
-2. **上传文件**：宝塔 → 文件 → 新建目录 `/www/eac-gateway/`，把本目录的 **三个文件** 上传进去：`worker.js`、`gateway-node.mjs`、`auth-github.mjs`（必须同目录）。
+2. **上传文件**：宝塔 → 文件 → 新建目录 `/www/eac-gateway/`，将 `worker.js`、`gateway-node.mjs`、`auth-github.mjs` 和 `oauth-governor.mjs` 上传到同一目录。
 3. **写配置**：在 `/www/eac-gateway/` 新建文件 `.env`，内容（三个真实值取自 `D:\our free model\eac-channel.private.json`：`base`→UPSTREAM_URL、`apiKey`→UPSTREAM_API_KEY、`signingSecret`→SIGNING_SECRETS）：
    ```ini
    UPSTREAM_URL=https://<中继地址>/v1（必须以 /v1 结尾——网关按它拼 /models 与 /chat/completions）

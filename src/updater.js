@@ -28,7 +28,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { stableStringify } from './canonical-json.js'
 import { restrictPermissions } from './open-external.js'
+
+export { stableStringify }
 
 const REPO = 'Ebony-Vinyl/dsh-our-free-model'
 /** This package's own name, as a package manager records it in the profile. */
@@ -82,21 +85,6 @@ export const PINNED_MANIFEST_PUBLIC_KEY = 'MCowBQYDK2VwAyEAeLdSVwYFyazc2PIBC0oLs
 /** The manifest fields a signature covers, in canonical (sorted-key) JSON. */
 const SIGNED_FIELDS = ['version', 'base', 'publishedAt', 'notes', 'files', 'minSupported']
 
-/**
- * Deterministic JSON: sorted keys, no whitespace, `undefined` dropped (object
- * fields) or nulled (array slots) — the same rules JSON.stringify applies, plus
- * key order. Both signer and verifier reduce the manifest to this form, so the
- * signature is over meaning, not byte layout.
- */
-export function stableStringify(value) {
-  if (Array.isArray(value)) return `[${value.map(row => stableStringify(row ?? null)).join(',')}]`
-  if (value !== null && typeof value === 'object') {
-    const keys = Object.keys(value).filter(key => value[key] !== undefined).sort()
-    return `{${keys.map(key => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`
-  }
-  return JSON.stringify(value ?? null)
-}
-
 /** Reduce a manifest to exactly the fields a signature covers. */
 function signaturePayload(payload) {
   const source = payload !== null && typeof payload === 'object' ? payload : {}
@@ -149,7 +137,7 @@ export function bustCdnCache(url, now = Date.now()) {
 const MAX_MANIFEST_BYTES = 256 * 1024
 const MAX_FILE_BYTES = 4 * 1024 * 1024
 const MAX_ENGINE_BYTES = 128 * 1024 * 1024
-const MAX_FILES = 128
+export const MAX_FILES = 512
 const ENGINE_BINARY = /^vendor\/magpie\/bin\/magpie-(?:win32-(?:x64|arm64)\.exe|(?:linux|darwin)-(?:x64|arm64))$/
 const SHA_RE = /^[0-9a-f]{64}$/
 const RESTART_MARKER = Symbol.for('our-free-model.restart-required-versions')
@@ -175,9 +163,9 @@ export function packageUsesHardLinks(pkgDir) {
   return false
 }
 
-/** Detect host rollback to a package version older than the code in memory. */
+/** Detect either store-linked bytes or a package-manager-owned installed copy. */
 export function installationIsManaged(pkgDir) {
-  return packageUsesHardLinks(pkgDir)
+  return packageUsesHardLinks(pkgDir) || isPackageManagerOwned(pkgDir)
 }
 
 /**
@@ -435,6 +423,16 @@ function sha256File(file) {
  */
 const STAGE_ATTEMPTS = 3
 const STAGE_BACKOFF_MS = 700
+const STAGE_MIN_BYTES_PER_SECOND = 64 * 1024
+const STAGE_MAX_TIMEOUT_MS = 10 * 60 * 1000
+
+/** Slow links need a size-dependent window, while stalled files stay bounded. */
+export function stageTimeoutFor(size, baseTimeoutMs = 30000) {
+  const base = Number.isFinite(baseTimeoutMs) && baseTimeoutMs > 0 ? baseTimeoutMs : 30000
+  const bytes = Number.isFinite(size) && size > 0 ? size : 0
+  return Math.min(STAGE_MAX_TIMEOUT_MS, Math.max(base, Math.ceil(bytes * 1000 / STAGE_MIN_BYTES_PER_SECOND)))
+}
+
 
 /** A CN egress to the CDN drops connections regularly, and a one-shot staging
  * turned one flaky second into a whole failed upgrade ("fetch failed" on a
@@ -460,28 +458,30 @@ function isTransientDownloadError(error) {
  *  mutable branch's raw bytes could move between the manifest read and the file
  *  download, which is exactly what pinning exists to prevent.
  *
- *  Both jsDelivr edges are recognized as origins here, because the manifest may
- *  itself have been discovered on either one: a gcore-sourced manifest composes
- *  gcore file URLs, and those need the same fallbacks. */
+ *  A manifest may be discovered on either jsDelivr edge, raw, or the raw proxy;
+ *  each official pinned source gets fallbacks to the same commit and file. */
 function stagedFileSources(manifestUrl, manifest, relativePath) {
   const file = fileUrlOf(manifestUrl, manifest, relativePath)
   const url = new URL(file)
-  const prefix = `/gh/${REPO}@`
-  const jsdelivr = url.hostname === 'cdn.jsdelivr.net' || url.hostname === 'gcore.jsdelivr.net'
-  if (url.protocol !== 'https:' || !jsdelivr || url.port
-    || url.username || url.password || !url.pathname.startsWith(prefix)
-    || !/^[a-f0-9]{40}\//.test(url.pathname.slice(prefix.length))) return [file]
-  const sha = url.pathname.slice(prefix.length).split('/')[0]
-  const rest = url.pathname.slice(prefix.length + sha.length + 1)
-  const cdn = new URL(url)
-  cdn.hostname = 'cdn.jsdelivr.net'
-  const gcore = new URL(url)
-  gcore.hostname = 'gcore.jsdelivr.net'
+  if (url.protocol !== 'https:' || url.port || url.username || url.password) return [file]
+  const cdnPrefix = `/gh/${REPO}@`
+  const rawPrefix = `/${REPO}/`
+  const proxyPrefix = `/https://raw.githubusercontent.com/${REPO}/`
+  let suffix
+  if (['cdn.jsdelivr.net', 'gcore.jsdelivr.net'].includes(url.hostname) && url.pathname.startsWith(cdnPrefix)) {
+    suffix = url.pathname.slice(cdnPrefix.length)
+  } else if (url.hostname === 'raw.githubusercontent.com' && url.pathname.startsWith(rawPrefix)) {
+    suffix = url.pathname.slice(rawPrefix.length)
+  } else if (url.hostname === 'gh-proxy.com' && url.pathname.startsWith(proxyPrefix)) {
+    suffix = url.pathname.slice(proxyPrefix.length)
+  } else return [file]
+  if (!/^[a-f0-9]{40}\//.test(suffix)) return [file]
+  const [sha, ...pathParts] = suffix.split('/')
+  const rest = pathParts.join('/')
+  const cdn = `https://cdn.jsdelivr.net/gh/${REPO}@${sha}/${rest}`
+  const gcore = `https://gcore.jsdelivr.net/gh/${REPO}@${sha}/${rest}`
   const raw = `https://raw.githubusercontent.com/${REPO}/${sha}/${rest}`
-  // Keep the origin that was actually asked first, then the other edge, then the
-  // two raw transports at the same pinned commit.
-  const others = [cdn.href, gcore.href].filter(href => href !== file)
-  return [file, ...others, raw, viaRawProxy(`${REPO}/${sha}/${rest}`)]
+  return [...new Set([file, cdn, gcore, raw, viaRawProxy(`${REPO}/${sha}/${rest}`)])]
 }
 
 export async function stageRelease({ manifest, manifestUrl, stageDir, fetchImpl = fetch, concurrency = 4, onProgress = () => {}, timeoutMs = 30000 }) {
@@ -511,12 +511,17 @@ export async function stageRelease({ manifest, manifestUrl, stageDir, fetchImpl 
       const file = manifest.files[cursor++]
       const target = path.join(stageDir, ...file.path.split('/'))
       const sources = stagedFileSources(manifestUrl, manifest, file.path)
+      const fileTimeoutMs = stageTimeoutFor(file.size, timeoutMs)
+      // Mirror fallback gets a fresh attempt, but cannot hold one file forever.
+      const deadline = Date.now() + Math.min(STAGE_MAX_TIMEOUT_MS, fileTimeoutMs * STAGE_ATTEMPTS * sources.length)
       let lastError
       for (let attempt = 1; attempt <= STAGE_ATTEMPTS; attempt += 1) {
         try {
-          const signal = AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined
           let body
           for (let mirror = 0; mirror < sources.length; mirror++) {
+            const remaining = deadline - Date.now()
+            if (remaining <= 0) throw new DOMException('file download deadline exceeded', 'TimeoutError')
+            const signal = AbortSignal.timeout(Math.min(fileTimeoutMs, remaining))
             try {
               const response = await fetchImpl(bustCdnCache(sources[mirror]), { redirect: 'error', signal })
               if (!response.ok) throw new Error(`HTTP ${response.status}`)
@@ -529,11 +534,13 @@ export async function stageRelease({ manifest, manifestUrl, stageDir, fetchImpl 
               // jsDelivr structurally cannot serve: its size ceiling answers 403
               // for the vendored engine binary, so the same pinned commit's raw
               // transport is tried instead. Any other 403 still stops here.
+              const host = new URL(sources[mirror]).hostname
               const oversized = status === '403' && ENGINE_BINARY.test(file.path)
+                && (host === 'cdn.jsdelivr.net' || host === 'gcore.jsdelivr.net')
               const canFallback = status
                 ? /^(3\d\d|404|429|5\d\d)$/.test(status) || oversized
                 : isTransientDownloadError(error)
-              if (!canFallback || mirror === sources.length - 1 || signal?.aborted) throw error
+              if (!canFallback || mirror === sources.length - 1) throw error
             }
           }
           if (body.length !== file.size) throw new Error(`size ${body.length} != manifest ${file.size}`)
@@ -857,6 +864,22 @@ export function verifyInstalled(pkgDir, manifest) {
  * @returns {boolean}
  */
 export function isPackageManagerOwned(pkgDir, packageName = PACKAGE_NAME) {
+  // A real virtual-store copy is owned even when only a workspace importer
+  // depends on it, and even when pnpm uses copy rather than hard links. That
+  // is different from an unrelated importer beside a plain release install.
+  let physical
+  try { physical = fs.realpathSync(pkgDir) } catch { physical = path.resolve(pkgDir) }
+  const physicalProfile = profileDirOf(physical)
+  const segments = path.relative(physicalProfile, physical).split(path.sep)
+  if (segments[0] === 'node_modules' && segments[1] === '.pnpm'
+    && segments[2] && segments[3] === 'node_modules'
+    && segments.slice(4).join('/') === packageName
+    && (readTextFile(path.join(physicalProfile, 'node_modules', '.modules.yaml')) !== undefined
+      || readTextFile(path.join(physicalProfile, 'node_modules', '.pnpm', 'lock.yaml')) !== undefined)) {
+    try {
+      if (JSON.parse(fs.readFileSync(path.join(physical, 'package.json'), 'utf8')).name === packageName) return true
+    } catch { /* other ownership records may still prove the install */ }
+  }
   const profileDir = profileDirOf(pkgDir)
   const lockfile = readTextFile(path.join(profileDir, 'pnpm-lock.yaml'))
   if (lockfile !== undefined && lockfileDeclaresPackage(lockfile, packageName)) return true
@@ -873,9 +896,21 @@ export function isPackageManagerOwned(pkgDir, packageName = PACKAGE_NAME) {
  * writes its lockfile and .modules.yaml (issue #773).
  */
 export function profileDirOf(pkgDir) {
-  let dir = path.resolve(pkgDir)
-  while (dir !== path.dirname(dir) && path.basename(dir) !== 'node_modules') dir = path.dirname(dir)
-  return path.dirname(dir)
+  // The profile root is the parent of the *outermost* node_modules segment.
+  // Walking to the *first* node_modules on the way up stops inside pnpm's
+  // isolated store: an isolated install sits at
+  //   <profile>/node_modules/.pnpm/<name>@<version>/node_modules/<name>
+  // so the first match is the store's inner node_modules and the lockfile
+  // lookup then points at the store, never at the profile. The guard misses
+  // every isolated install that way (issue #343 review asked for the real
+  // linker matrix). Splitting on the separator keeps hoisted, scoped and
+  // nested-dependency layouts on the same profile root.
+  const resolved = path.resolve(pkgDir)
+  const parts = resolved.split(path.sep)
+  const outermost = parts.indexOf('node_modules')
+  if (outermost <= 0) return path.dirname(resolved)
+  const prefix = parts.slice(0, outermost).join(path.sep)
+  return prefix === path.parse(resolved).root.replace(/[\\/]$/, '') ? path.parse(resolved).root : prefix || path.sep
 }
 
 function readTextFile(file) {
@@ -883,9 +918,13 @@ function readTextFile(file) {
 }
 
 /** True when a pnpm lockfile records a `specifier` for `name` as a dependency.
- *  The importer's dependency entry is the only place the package name appears
- *  as a bare mapping key with a `specifier` child; pinned `packages:` and
- *  `snapshots:` keys carry `name@<specifier>` and cannot match.
+ *  Only the profile's own importer counts. A lockfile may also carry workspace
+ *  importers (`packages/app:`) whose dependencies are not installed into the
+ *  profile's node_modules; matching one of those would refuse an upgrade on an
+ *  install the profile never handed to pnpm (issue #343 review: cross-importer
+ *  matching is not byte ownership). A lockfile without an `importers:` section
+ *  (v6 style) keeps its root dependencies at the top level, so the whole text is
+ *  the root scope.
  *
  *  A `link:` specifier is deliberately not ownership: pnpm records no version
  *  and no integrity for a link, so it owns the junction and never the bytes.
@@ -895,14 +934,23 @@ function readTextFile(file) {
  *  pnpm can re-extract, and stays "owned". */
 export function lockfileDeclaresPackage(text, name) {
   const lines = text.split(/\r?\n/)
+  const importers = lines.findIndex(line => /^importers:\s*$/.test(line))
+  let scope = lines
+  if (importers !== -1) {
+    const rootStart = lines.findIndex((line, index) => index > importers && /^\s{2}(?:\.|'\.'|"\.")\s*:\s*(?:#.*)?$/.test(line))
+    if (rootStart === -1) return false
+    let end = rootStart + 1
+    while (end < lines.length && (lines[end].trim() === '' || /^\s{4,}/.test(lines[end]))) end += 1
+    scope = lines.slice(rootStart + 1, end)
+  }
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const entry = new RegExp(`^(\\s*)['"]?${escaped}['"]?\\s*:\\s*$`)
-  for (let index = 0; index < lines.length; index += 1) {
-    const match = entry.exec(lines[index])
+  for (let index = 0; index < scope.length; index += 1) {
+    const match = entry.exec(scope[index])
     if (match === null) continue
     const indent = match[1].length
-    for (let child = index + 1; child < lines.length; child += 1) {
-      const line = lines[child]
+    for (let child = index + 1; child < scope.length; child += 1) {
+      const line = scope[child]
       if (line.trim() === '') continue
       if (line.length - line.trimStart().length <= indent) break
       if (/^\s*"?specifier"?\s*:\s*['"]?link:/.test(line)) return false
@@ -912,9 +960,7 @@ export function lockfileDeclaresPackage(text, name) {
   return false
 }
 
-/** True when `node_modules/.modules.yaml` hoists `name@<specifier>`. pnpm
- *  writes this file as JSON on newer releases and as YAML on older ones, so
- *  the JSON spelling is parsed and the YAML spelling scanned by indentation. */
+/** True when .modules.yaml records this package in its hoisted locations. */
 function modulesHoistsPackage(text, name) {
   let parsed
   try { parsed = JSON.parse(text) } catch { parsed = undefined }
@@ -942,7 +988,7 @@ function modulesHoistsPackage(text, name) {
 /** The refusal `apply` raises for a package-manager-owned copy. Carries
  *  `statusCode: 409`, the settings API's refusal convention for an install
  *  whose bytes another writer owns (see index.js `MANAGED_MESSAGE`). */
-const PACKAGE_MANAGER_REFUSAL = 'this installation is owned by pnpm; the in-app upgrade would be a second writer and can corrupt the copy — update it with pnpm (or reinstall from a release)'
+const PACKAGE_MANAGER_REFUSAL = 'this installation is owned by pnpm; the in-app upgrade would be a second writer and can corrupt the copy — update it with pnpm, or set distribution: managed in the profile so pnpm stays the only writer, or reinstall from a release; a relative link: dependency keeps in-app upgrades safe'
 
 /**
  * The upgrade lifecycle. The optional activate callback lets the Host include
@@ -963,7 +1009,6 @@ export class PluginUpdater {
   constructor({ pkgDir, dataDir, settings, log = () => {}, fetchImpl = fetch, defaultSources = DEFAULT_MANIFEST_SOURCES, manifestPublicKey = PINNED_MANIFEST_PUBLIC_KEY, runningVersion, processEpoch: epoch = processEpoch }) {
     this.deps = { pkgDir, dataDir, settings, log, fetchImpl, defaultSources, manifestPublicKey, runningVersion, processEpoch: epoch }
     this.latest = undefined
-    this.latestContentDrift = false
     this.checkedAt = 0
     this.error = ''
     this.applying = false
@@ -1052,9 +1097,12 @@ export class PluginUpdater {
     const recoveryRequired = state?.phase === 'recovery-required' || (unfinished && !active)
     const restartMarker = restartRequiredVersions.get(this.deps.pkgDir)
     const restartRequired = restartMarker?.epoch === this.deps.processEpoch && restartMarker.version === installedVersion
+    /* Availability is version order alone. A manifest that re-signs different
+       bytes under the same version number is NOT an update offer: the repo's
+       main branch is the live source, so "same version, new hashes" would turn
+       every push into a silent release to every self-managed install. */
     const versionOrder = this.latest === undefined ? -1 : compareVersions(this.latest.version, current)
-    const available = !restartRequired && this.latest !== undefined
-      && (versionOrder > 0 || (versionOrder === 0 && this.latestContentDrift))
+    const available = !restartRequired && this.latest !== undefined && versionOrder > 0
     this.history = this.loadHistory()
     return {
       current,
@@ -1098,24 +1146,14 @@ export class PluginUpdater {
         throw new Error(`update path requires at least ${manifest.minSupported}; ${current} is installed`)
       }
       this.latest = manifest
-      this.latestContentDrift = compareVersions(manifest.version, current) === 0 && !this.installedMatches(manifest)
       this.manifestUrl = source
       this.checkedAt = Date.now()
       this.error = ''
       this.deps.log?.(`our-free-model: update check via ${source} -> ${manifest.version} (installed ${current})`)
-      return { available: compareVersions(manifest.version, current) > 0 || this.latestContentDrift, current, latest: manifest.version }
+      return { available: compareVersions(manifest.version, current) > 0, current, latest: manifest.version }
     } catch (error) {
       this.error = String(error?.message ?? error)
       throw error
-    }
-  }
-
-  installedMatches(manifest) {
-    try {
-      verifyInstalled(this.deps.pkgDir, manifest)
-      return true
-    } catch {
-      return false
     }
   }
 
@@ -1157,6 +1195,11 @@ export class PluginUpdater {
       targetVersion = manifest.version
       if (version !== undefined && manifest.version !== version) throw new Error(`manifest offers ${manifest.version}, not ${version}`)
       if (compareVersions(manifest.version, previous) < 0) throw new Error(`installed ${previous} is newer than ${manifest.version}`)
+      /* Equal version is refused too. The only way a same-version manifest can
+         differ is that its files were re-signed, and honouring that made every
+         push to main a release in disguise (see status()). An owner who really
+         needs to replace bytes bumps the version. */
+      if (compareVersions(manifest.version, previous) === 0) throw new Error(`${manifest.version} is already installed; bump the version to publish a new build`)
 
       onProgress({ phase: 'download' })
       // `check` above only accepts signed manifests, but this guard is cheap and
@@ -1235,7 +1278,6 @@ export class PluginUpdater {
       }
       this.saveUpgradeState({ ...state, phase: 'complete', activated, restartRequired })
       if (restartRequired) restartRequiredVersions.set(this.deps.pkgDir, { version: manifest.version, epoch: this.deps.processEpoch })
-      this.latestContentDrift = false
       try { fs.rmSync(this.stageDir, { recursive: true, force: true }) } catch (error) { this.deps.log?.(`our-free-model: staging cleanup failed (${error?.message ?? error})`) }
       const record = { from: previous, to: manifest.version, at: Date.now(), ok: true, files: manifest.files.length, bytes: staged.bytes, backedUp, activated, restartRequired, reused: staged.reused }
       this.recordHistory(record)
