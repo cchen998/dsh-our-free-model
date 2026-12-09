@@ -154,13 +154,13 @@
     },
     {
       "path": "src/catalog.js",
-      "size": 58277,
-      "sha256": "975b07f7bc2688b0bcbd54909ea2a23963ee035c8433c0016c9970a71273358c"
+      "size": 63741,
+      "sha256": "d385ece0176654931f0d2f6695df5ee4a25295f34da948ac8e80e3ff3a950fd5"
     },
     {
       "path": "src/chan-relay.js",
-      "size": 14690,
-      "sha256": "2f985e8a2e9b9c4842a0dc1376f233a8a61ceaed5c28b6dd92c1a4db7ac6dbef"
+      "size": 14921,
+      "sha256": "fbaefbde8b99489317963ead093d7aea16f863df52e63cdde0c98bc39d74ce9b"
     },
     {
       "path": "src/channel.js",
@@ -174,8 +174,8 @@
     },
     {
       "path": "src/core.js",
-      "size": 38221,
-      "sha256": "913560c65a3158d972ed8f11489ed510498de8d5f801936a11206e51321aaff0"
+      "size": 38782,
+      "sha256": "90236858aae91f6000981d9e726cf3f63cf144b27183d8b5056737447c0fc746"
     },
     {
       "path": "src/disclaimer.js",
@@ -199,8 +199,8 @@
     },
     {
       "path": "src/effort.js",
-      "size": 12839,
-      "sha256": "3a2adb0f6fab1ba0a6be225f64d01b1ec4b9d7d2bfe4973150c4502cd5b7fb9b"
+      "size": 13016,
+      "sha256": "c72e9cdd82e90468b7315dc6cd4e0111290241d4cba1704ede6dd51a0eef2faa"
     },
     {
       "path": "src/egress.js",
@@ -214,8 +214,8 @@
     },
     {
       "path": "src/extensions.js",
-      "size": 104133,
-      "sha256": "6c5efcda96003f0670806226a3f7200b94c8c358653b90a13a420607695131c1"
+      "size": 105180,
+      "sha256": "c06a01782d0a06ccf64a94336f1d423495c6e24760328f51f266ce7e952c708a"
     },
     {
       "path": "src/feed.js",
@@ -224,8 +224,8 @@
     },
     {
       "path": "src/forward.js",
-      "size": 77466,
-      "sha256": "b629d77bead24383f52c1fd4738df3270c5571f3d9ac77e662940c6f507c382e"
+      "size": 77944,
+      "sha256": "57bf0cfaae0cea344cad7db4e6bdb68671cf0bdd50db61da3ce9589998000fde"
     },
     {
       "path": "src/gemini.js",
@@ -524,8 +524,8 @@
     },
     {
       "path": "src/store.js",
-      "size": 39655,
-      "sha256": "3feaf2059dc7f7ba9ed464449501e3f05b86acdddc58967196ca0acacdc10737"
+      "size": 43660,
+      "sha256": "d2041ed0560d62f9b978d31de198fc0cda74f5675aace5b918b3a8c7df6244c2"
     },
     {
       "path": "src/stream.js",
@@ -669,8 +669,8 @@
     },
     {
       "path": "src/updater.js",
-      "size": 67946,
-      "sha256": "e979ee2188c696eff23a2c3e4248551ce2a1287fad97a82860e1aa057fcc114e"
+      "size": 74532,
+      "sha256": "4297fa38c280d244ae47514b745fe97220dcddabf9792520e0ade53850ed48bf"
     },
     {
       "path": "src/upstream.js",
