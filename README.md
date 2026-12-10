@@ -148,7 +148,7 @@ Windows 版随 Release 发布。macOS 版是社区构建，未做 Apple 签名�
 宿主限制 `link:` 依赖或 junction 时，用可信源码打出的 tarball 装进 profile：把包放进 `<DSH_HOME>/profiles/<profile>/vendor/`，在 profile 的 `package.json` dependencies 里指向它，再把 `dsh-our-free-model` 追加到 `dsh.profile.bundles`。
 
 ```json
-"dsh-our-free-model": "file:./vendor/dsh-our-free-model-3.0.1.tgz"
+"dsh-our-free-model": "file:./vendor/dsh-our-free-model-3.0.2.tgz"
 ```
 
 文件名版本跟随仓库 `package.json`，不要换成同名 npm 注册表版本。完整步骤与注意事项见[安装说明](docs/install.md#手工安装本地-tarball)。
@@ -214,7 +214,7 @@ npm run start:standalone
 - [聚合渠道](docs/features.md#聚合渠道)
 - [省 Token](docs/features.md#省-token)
 - [路由](docs/features.md#路由)
-- [本地网关](docs/features.md#本地网关)
+- [本地网关](docs/features.md#本地网关) · 渠道网关断流时，中继会关闭连接，让调用方收到传输错误。
 - [插件中心](docs/features.md#插件中心)
 - [公告与升级](docs/features.md#公告与升级)：自管安装默认每 6 小时检查更新一次，公告单独轮询。
 - [看板与界面](docs/features.md#看板与界面)
