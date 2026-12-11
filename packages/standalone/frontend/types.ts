@@ -1,3 +1,4 @@
+export type C10Page = 'local-models' | 'multimodal-studio'
 export type Page = string
 export type VisibilityLane = 'free' | 'kilo' | 'eac' | 'aggregate' | 'subscription' | 'combo' | 'account' | 'extension'
 
@@ -9,6 +10,7 @@ export interface VisibilityPolicy {
 
 export interface Model {
   id: string
+  testModelId?: string
   name: string
   channel: string
   routable: boolean

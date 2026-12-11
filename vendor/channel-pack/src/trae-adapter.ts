@@ -19,6 +19,7 @@ import { reasoningRankOf } from './reasoning-ladder.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
 import { settingsNamespaceFor } from './settings-compat.js'
 import {
+  TRAE_DEV_CONTEXT_TOKENS,
   TRAE_DEFAULT_MODEL,
   TRAE_MAX_CONTEXT_TOKENS,
   TRAE_REQUEST_TIMEOUT_MS,
@@ -40,9 +41,10 @@ import {
   type TraeRemoteModel,
 } from './trae.js'
 import { TRAE, type TraeFallbackModel, type TraeProduct } from './trae-product.js'
-import { classifyTraeError, recordsTraeRateLimit, shouldRotateTraeAccount, traeEmbeddedClientStatus } from './trae-errors.js'
+import { classifyTraeError, recordsTraeRateLimit, shouldRotateTraeAccount, traeEmbeddedClientStatus, type TraeErrorKind } from './trae-errors.js'
 import { projectRequestImage, type ImageRequestTarget } from './image-budget.js'
 import { normalizeHarnessMessages } from './message-shape.js'
+import { retryAfterMsFromResponse } from './retry-after.js'
 import { createBlankReasoningSuppressor, createReasoningLoopDetector, hasUsableToolName, isProseTruncatedByStopString, isReasoningLoopGuardEnabled, isTruncatedArguments, normalizeToolArguments, readWithIdleTimeout, reasoningLoopFailure, resolveEmptyResponseReason, resolveToolPairing, splitThinkTaggedContent, stripBareThinkCloseTagIfEnabled, stripCourseLeakFromHistoryContent, stripCourseLeakIfEnabled } from './sse.js'
 import {
   registerAdapterIdempotent,
@@ -156,31 +158,28 @@ function resolveChunkTimeoutMs(): number {
   return Number.parseInt(process.env.DSH_TRAE_SSE_CHUNK_TIMEOUT_MS ?? '', 10) || 120_000
 }
 
-/** 限流重置时间的本地兜底（毫秒，1 小时）。 */
+/** 配额耗尽和其他既有标记的本地冷却（1 小时）。 */
 const TRAE_RATE_LIMIT_FALLBACK_MS = 3_600_000
+/** 软限流缺少有效 Retry-After 时沿用 RACCOON 的 60 秒兜底。 */
+const TRAE_SOFT_RATE_FALLBACK_MS = 60_000
 
 /** 单次请求最多换几个账号（含首次），防雪崩。 */
 const TRAE_MAX_ROTATE = 3
 
-/**
- * **流内**（SSE `event:error`）可换号错误的哨兵码。
- *
- * ## 为什么需要它（真实缺陷）
- *
- * 换号逻辑整体位于 `if (!response.ok)` 分支内 —— 只在 **HTTP 非 2xx** 时执行。
- * 而上游确实会用 **HTTP 200 + SSE `event:error`** 下发额度/限流错误
- * （实测依据见 {@link traeStreamErrorMessage} 的 4001 记录）。
- * 那条路径下换号代码**一行都不执行**，直接抛 `QUOTA_EXCEEDED` ——
- * 而它**不在 DSH 的可重试集合**里，用户看到的就是「不会切换账号」。
- *
- * 故流内错误在「**尚未产出任何内容**」时用本码抛出，交由
- * {@link TraeAdapter.stream} 的外层循环捕获并换号重发。
- *
- * ⚠️ **必须与真实 provider-neutral 码区分**：这个码**只在本适配器内部**
- * 传递，绝不会漏给 DSH（外层要么换号成功，要么改抛真实错误码）。
- * 用一个明显不可能与 DSH taxonomy 冲突的字符串，避免调用方误判。
- */
-const TRAE_ROTATABLE_STREAM_ERROR = 'TRAE_ROTATABLE_STREAM_ERROR'
+function traeRateLimitResetAtMs(kind: TraeErrorKind, headers: Response['headers']): number {
+  const now = Date.now()
+  if (kind !== 'soft-rate') return now + TRAE_RATE_LIMIT_FALLBACK_MS
+  const retryAfter = retryAfterMsFromResponse(headers, now)
+  if (retryAfter !== undefined && Number.isSafeInteger(now + retryAfter)) return now + retryAfter
+  return now + TRAE_SOFT_RATE_FALLBACK_MS
+}
+
+/** 标记首个输出前的 SSE 额度/限流错误，供外层判断能否换号重发。 */
+class TraeRotatableStreamError extends LlmError {
+  constructor(message: string, readonly kind: 'quota-exceeded' | 'soft-rate') {
+    super(message, kind === 'soft-rate' ? 'RATE_LIMIT' : 'QUOTA_EXCEEDED')
+  }
+}
 
 /**
  * 流内错误是否**值得换号**。
@@ -223,6 +222,8 @@ export interface TraeAdapterOptions {
    * 与 `LoomyAdapterOptions.resolveCredential` 同款（那里是既有正确实现）。
    */
   resolveCredential: (modelId?: string) => Promise<TraeCredential | undefined>
+  /** 既有解析和续期未找到可用凭据时，检查是否是该模型的池账号全部在冷却。 */
+  throwIfAllAccountsRateLimited?: (modelId: string) => void
   /** 静默续期凭据。 */
   refresh: (accountId?: string, reason?: 'auth') => Promise<void>
   /** 动态拉取远端模型列表；失败时回退到 `product.fallbackModels`。 */
@@ -792,28 +793,26 @@ export class TraeAdapter extends LlmAdapter {
   }
 
   /**
-   * 模型上下文采用远端声明与保守 200K 总窗口中的较小值。
+   * 采用远端声明，Dev 保留 200K 上限，Max 上限为 1M。
    */
-  private contextWindowFor(model: string): number | undefined {
+  private contextWindowFor(model: string, maxMode: boolean): number | undefined {
     const meta = this.remoteMeta.get(model)
-    const declared = this.maxModeFor(model) ? meta?.maxContextWindow : meta?.contextWindow ?? this.fallbackIndex.get(model)?.contextWindow
-    return declared === undefined ? undefined : Math.min(declared, TRAE_MAX_CONTEXT_TOKENS)
+    const declared = maxMode ? meta?.maxContextWindow : meta?.contextWindow ?? this.fallbackIndex.get(model)?.contextWindow
+    return declared === undefined ? undefined : Math.min(declared, maxMode ? TRAE_MAX_CONTEXT_TOKENS : TRAE_DEV_CONTEXT_TOKENS)
   }
 
   /**
-   * 该模型本次是否启用 Max 路由；预算仍受保守总窗口约束。
+   * 该模型本次是否启用 Max 路由。
    *
    * 三个条件缺一不可（对齐 `Trae2api-cn/trae_remote_client.py:249-277`）：
-   * 1. 产品级开关（`DSH_TRAE_MAX_MODE`）显式开启；
+   * 1. 产品级开关显式开启（偏好文件或 `DSH_TRAE_MAX_MODE`）；
    * 2. 远端 `display_config.max_mode === true` —— **绝不**给未标记的模型硬套
    *    Max 参数，上游会拒绝（`_max_mode_requested` 的注释明写
    *    "Never fabricate max limits for a model the account config does not mark"）；
    * 3. 若配置了白名单，模型须在其中。
    */
   private maxModeFor(model: string): boolean {
-    if (this.product.maxMode !== true) return false
-    const meta = this.remoteMeta.get(model)
-    if (meta === undefined || meta.maxMode !== true) return false
+    if (this.remoteMeta.get(model)?.maxMode !== true || this.product.maxMode !== true) return false
     const whitelist = this.product.maxModeModels
     if (whitelist !== undefined && whitelist.length > 0 && !whitelist.includes('*')) {
       return whitelist.includes(model)
@@ -864,16 +863,16 @@ export class TraeAdapter extends LlmAdapter {
    * ⚠️ 实测远端主流模型声明的是 **32000**，而兜底表旧值写的 128000 会让
    * DSH 索要一个上游不接受的值。远端可用时一律以远端为准。
    */
-  private maxOutputTokensFor(model: string): number | undefined {
+  private maxOutputTokensFor(model: string, maxMode: boolean, contextWindow: number | undefined): number | undefined {
     const meta = this.remoteMeta.get(model)
     // Max 模式下 `model_detail_list` 的 `__max` 那条声明的输出上限才是准的
     // （实测 `custom_model_1M__max` 384000 vs `__dev` 64000）。
-    const declared = this.maxModeFor(model) && meta?.maxModeOutputTokens !== undefined
+    const declared = maxMode && meta?.maxModeOutputTokens !== undefined
       ? meta.maxModeOutputTokens
       : meta !== undefined ? meta.maxOutputTokens
         : this.fallbackIndex.get(model)?.contextWindow === undefined ? undefined : this.product.fallbackMaxOutputTokens
     if (declared === undefined) return undefined
-    return Math.min(clampTraeMaxTokens(declared) ?? 32_000, this.contextWindowFor(model) ?? TRAE_MAX_CONTEXT_TOKENS)
+    return Math.min(clampTraeMaxTokens(declared) ?? 32_000, contextWindow ?? TRAE_DEV_CONTEXT_TOKENS)
   }
 
   /**
@@ -966,9 +965,10 @@ export class TraeAdapter extends LlmAdapter {
       // ⚠️ 与 listModels 同源：必须逐模型判定，否则准入闸门仍会拦下图。
       inputModalities: this.inputModalitiesFor(model),
     }
-    const contextWindow = this.contextWindowFor(model)
+    const maxMode = this.maxModeFor(model)
+    const contextWindow = this.contextWindowFor(model, maxMode)
     if (contextWindow !== undefined) resolved.context = { contextWindow }
-    const maxTokens = this.maxOutputTokensFor(model)
+    const maxTokens = this.maxOutputTokensFor(model, maxMode, contextWindow)
     if (maxTokens !== undefined) resolved.defaultMaxTokens = maxTokens
     // 推理强度档位：远端 `reasoning_effort_config` 权威（见 reasoningFor）。
     const reasoning = this.reasoningFor(model)
@@ -1000,12 +1000,20 @@ export class TraeAdapter extends LlmAdapter {
     // 不按模型过滤，限流标记被忽略（用户报障「没有切换」的根因之一）。
     let credential = await this.options.resolveCredential(options.model)
     if (credential === undefined || isTraeExpired(credential)) {
-      await this.options.refresh()
+      try {
+        await this.options.refresh()
+      } catch (error) {
+        if (credential === undefined && !options.signal?.aborted) {
+          this.options.throwIfAllAccountsRateLimited?.(options.model)
+        }
+        throw error
+      }
       // ⚠️ 传 `options.model`：选号必须按**本轮的模型**过滤限流账号，
       // 否则刚标记的限流账号会被再次选中（见 options 类型处的说明）。
       credential = await this.options.resolveCredential(options.model)
     }
     if (credential === undefined || credential.access_token.length === 0) {
+      this.options.throwIfAllAccountsRateLimited?.(options.model)
       throw new LlmError('trae: no usable credential; log in first', 'MISSING_CREDENTIAL')
     }
 
@@ -1106,10 +1114,12 @@ export class TraeAdapter extends LlmAdapter {
     if (options.temperature !== undefined) openaiBody.temperature = options.temperature
     // 输出额度收敛到保守上限（默认 32000，见 clampTraeMaxTokens）。
     // 不收敛时客户端索要 131072 会把上游打成 4xx。
-    const modelMaxTokens = this.maxOutputTokensFor(options.model) ?? 32_000
+    // 同一请求只取一次偏好，窗口和 strategy 使用同一份判定。
+    const maxMode = this.maxModeFor(options.model)
+    const contextWindow = this.contextWindowFor(options.model, maxMode) ?? TRAE_DEV_CONTEXT_TOKENS
+    const modelMaxTokens = this.maxOutputTokensFor(options.model, maxMode, contextWindow) ?? 32_000
     const maxTokens = clampTraeMaxTokens(options.maxTokens ?? modelMaxTokens, modelMaxTokens)
     if (maxTokens !== undefined) openaiBody.max_tokens = maxTokens
-    const contextWindow = this.contextWindowFor(options.model) ?? TRAE_MAX_CONTEXT_TOKENS
     openaiBody.context_window_size = contextWindow
     openaiBody.prompt_max_tokens = Math.max(0, contextWindow - (maxTokens ?? 32_000))
     if (options.stop !== undefined && options.stop.length > 0) openaiBody.stop = options.stop
@@ -1127,16 +1137,7 @@ export class TraeAdapter extends LlmAdapter {
     // `context_window_size` 并注入 `strategy=max`（见 traeMaxModeFields）。
     //
     // 保留已收敛的客户端输出预算。
-    if (this.maxModeFor(options.model)) {
-      const meta = this.remoteMeta.get(options.model)
-      Object.assign(
-        openaiBody,
-        traeMaxModeFields(
-          meta?.maxContextWindow ?? TRAE_MAX_CONTEXT_TOKENS,
-          maxTokens,
-        ),
-      )
-    }
+    if (maxMode) Object.assign(openaiBody, traeMaxModeFields(contextWindow, maxTokens))
 
     // system 提示并入 messages 顶部（同样要在转换之前，以便 content 被规范化）。
     if (options.system !== undefined && options.system.length > 0) {
@@ -1181,7 +1182,7 @@ export class TraeAdapter extends LlmAdapter {
             await this.options.accountPool.updateModelRateLimit(
               currentAccountId,
               options.model,
-              Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS,
+              traeRateLimitResetAtMs(lastKind, response.headers),
             )
           }
           const next = await this.options.accountPool.getAvailableAccount(
@@ -1223,7 +1224,7 @@ export class TraeAdapter extends LlmAdapter {
     //
     // ① **空响应**（HTTP 200 但一个事件都没发）→ 重试一次（同账号）；
     // ② **流内可换号错误**（`event:error` 4008/4011，见
-    //    {@link TRAE_ROTATABLE_STREAM_ERROR}）→ **换号重发**。
+    //    {@link TraeRotatableStreamError}）→ **换号重发**。
     //
     // 两者都**只在尚未产出任何 chunk 时**才允许：`consumeSse` 保证空响应
     // 错误只在首个事件前抛；流内错误则由 `!gotAnyContent` 把关。因此不存在
@@ -1239,10 +1240,10 @@ export class TraeAdapter extends LlmAdapter {
         return
       } catch (error) {
         // ② 流内可换号错误 → 标记当前账号 + 取下一个账号重发。
-        if (error instanceof LlmError && error.code === TRAE_ROTATABLE_STREAM_ERROR) {
-          // 无账号池、或换号预算用尽 → 如实抛出（去掉哨兵码，换真实语义）。
+        if (error instanceof TraeRotatableStreamError) {
+          // 无账号池、或换号预算用尽 → 直接报告上游额度或限流错误。
           if (this.options.accountPool === undefined || rotateBudget <= 0) {
-            throw new LlmError(error.message, 'QUOTA_EXCEEDED')
+            throw error
           }
           if (options.signal?.aborted) throw error
 
@@ -1254,7 +1255,7 @@ export class TraeAdapter extends LlmAdapter {
             await this.options.accountPool.updateModelRateLimit(
               currentAccountId,
               options.model,
-              Date.now() + TRAE_RATE_LIMIT_FALLBACK_MS,
+              traeRateLimitResetAtMs(error.kind, response.headers),
             )
           }
           // 取下一个账号。
@@ -1268,7 +1269,7 @@ export class TraeAdapter extends LlmAdapter {
             this.product.id, options.model, triedStreamAccounts,
           )
           if (next === null || next === undefined || triedStreamAccounts.has(next.entry.id)) {
-            throw new LlmError(error.message, 'QUOTA_EXCEEDED')
+            throw error
           }
           triedStreamAccounts.add(next.entry.id)
           credential = next.credential as TraeCredential
@@ -1675,13 +1676,13 @@ export class TraeAdapter extends LlmAdapter {
                   // 都不执行**（它只写在 `if (!response.ok)` 里），而该码不在
                   // DSH 的可重试集合 → 用户报障「不会切换账号」。
                   //
-                  // 现在：**未产出任何内容**时抛哨兵码，让外层换号重发；
+                  // 现在：**未产出任何内容**时给错误标记可换号，让外层换号重发；
                   // 已有输出则如实抛真实错误码（绝不重放，防重复计费）。
                   if (ev.errorCode !== undefined && ev.errorMessage !== undefined) {
                     const message = traeStreamErrorMessage(ev.errorCode, ev.errorMessage, options.model)
                     const embeddedStatus = traeEmbeddedClientStatus(ev.errorMessage)
                     if (embeddedStatus === undefined && isRotatableStreamError(ev.errorCode) && !gotAnyContent) {
-                      throw new LlmError(message, TRAE_ROTATABLE_STREAM_ERROR)
+                      throw new TraeRotatableStreamError(message, ev.errorCode === 4008 ? 'quota-exceeded' : 'soft-rate')
                     }
                     // 4001（模型不可调用）不换号：换账号也是同一模型被拒。
                     throw new LlmError(

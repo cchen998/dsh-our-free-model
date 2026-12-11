@@ -22,7 +22,9 @@ import { toChatMessages, toClaudeMessages, toResponseInput, toToolDefs, repairTo
 import { CODE, UpstreamError, postStreamed } from './http.js'
 import { postSealedStreamed } from './eac.js'
 import { postKiloStreamed } from './kilo.js'
-import { postAggregateStreamed, postCompatibleStreamed, isAggregateEntry } from './aggregate.js'
+import net from 'node:net'
+import { c10Fault } from './forward.js'
+import { postAggregateStreamed, postCompatibleStreamed, isAggregateEntry, resolveProvider } from './aggregate.js'
 import { finishReason, readStream, sanitizeUsage, windowTokens } from './stream.js'
 import { DEFAULT_LEVEL, MIN_BUDGET, budgetFor, defaultEffortFor, effortPatchFor, effortsFor, hasDeclaredEffortMenu, resolveLevel } from './effort.js'
 import { createChannel } from './channel.js'
@@ -52,11 +54,18 @@ import { isSubscriptionEntry, subscriptionChunks } from './subscription-adapter.
 const CHAIN_SILENCE_MS = 25_000
 
 /** Recognize request images, including tool-result content and compatible API blocks. */
+function* requestImages(content) {
+  if (Array.isArray(content)) {
+    for (const part of content) yield* requestImages(part)
+  } else if (content !== null && typeof content === 'object' && content.offloaded !== true) {
+    if (content.type === 'image' || content.type === 'image_url' || content.type === 'input_image'
+      || content.image_url !== undefined) yield content
+    else yield* requestImages(content.content)
+  }
+}
+
 function hasRequestImage(content) {
-  if (Array.isArray(content)) return content.some(hasRequestImage)
-  if (content === null || typeof content !== 'object' || content.offloaded === true) return false
-  return content.type === 'image' || content.type === 'image_url' || content.type === 'input_image'
-    || content.image_url !== undefined || hasRequestImage(content.content)
+  return !requestImages(content).next().done
 }
 
 /** Distinguishes "the watchdog fired" from a row the iterator really produced. */
@@ -80,6 +89,95 @@ async function nextOrSilence(iterator, ms) {
   } finally {
     clearTimeout(timer)
   }
+}
+
+export const C10_CLOUD_VISION = 'nvidia_nim/minimaxai/minimax-m3.1-flash'
+const C10_CLOUD_CHAT_URL = 'https://integrate.api.nvidia.com/v1/chat/completions'
+const C10_MAX_IMAGE_BYTES = 131072
+
+function c10Target(entry) {
+  return isAggregateEntry(entry) && (entry.id === C10_CLOUD_VISION || entry.c10Local === true)
+}
+
+export function c10VisionFor(entry, aggregate) {
+  if (!c10Target(entry)) return null
+  if (entry.visionEvidence !== true) return entry.visionEvidence ?? null
+  try {
+    const target = resolveProvider(aggregate, entry.providerId)
+    return entry.id === C10_CLOUD_VISION ? target.chatUrl === C10_CLOUD_CHAT_URL : target.managedLocal
+  } catch {
+    return false
+  }
+}
+
+function isC10LocalVision(entry, aggregate) {
+  return entry.c10Local === true && c10VisionFor(entry, aggregate) === true
+}
+
+// null keeps the legacy capability rules for groups outside C10.
+export function c10ComboVisionFor(entry, snapshot) {
+  if (!isComboEntry(entry)) return null
+  const leaves = comboChain(entry, snapshot.catalog, { peek: true })
+  if (!leaves.some(c10Target)) return null
+  return leaves.every(row => isC10LocalVision(row, snapshot.settings?.aggregate))
+}
+
+function c10ImageAllowed(value, allowHttps) {
+  if (typeof value !== 'string') return false
+  if (value.startsWith('data:')) {
+    if (value.length > 23 + 4 * Math.ceil(C10_MAX_IMAGE_BYTES / 3)) return false
+    const match = /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/]+={0,2})$/.exec(value)
+    if (!match || match[2].length % 4 !== 0) return false
+    const bytes = Buffer.from(match[2], 'base64')
+    if (bytes.length > C10_MAX_IMAGE_BYTES || bytes.toString('base64') !== match[2]) return false
+    return match[1] === 'png' ? bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
+      : bytes.subarray(0, 3).toString('hex') === 'ffd8ff'
+  }
+  const authority = /^https:\/\/([^/?#]+)/i.exec(value)?.[1]
+  if (!allowHttps || !authority || authority.includes('@') || /[\s\x00-\x1f\x7f\\]/u.test(value)) return false
+  try {
+    const url = new URL(value)
+    const host = url.hostname.replace(/\.$/, '')
+    return !url.username && !url.password && !net.isIP(host) && !host.startsWith('[') && host.includes('.')
+      && !/\.(?:localhost|local|localdomain|internal|lan|home|corp|test|invalid|onion|arpa|example)$/.test(host)
+  } catch {
+    return false
+  }
+}
+
+export function assertC10Vision(entry, snapshot, messages, { resolveHostImages = false } = {}) {
+  const images = (Array.isArray(messages) ? messages : []).flatMap(message =>
+    Array.from(requestImages(message), part => ({ role: message.role, part })))
+  if (images.length === 0) return false
+  const combo = isComboEntry(entry)
+  if (combo) {
+    const vision = c10ComboVisionFor(entry, snapshot)
+    if (vision === null) return false
+    if (!vision) throw c10Fault('cloud_vision_selection_required', 'model')
+  } else {
+    if (!c10Target(entry)) return false
+    if (c10VisionFor(entry, snapshot.settings?.aggregate) !== true) throw c10Fault('unsupported_vision', 'model')
+  }
+  if (images.length !== 1) throw c10Fault('unsupported_vision', 'messages')
+  const { role, part } = images[0]
+  // Native tool-result images are projected into a follow-up user message for Chat.
+  if (role !== 'user' && (role !== 'tool' || part.type !== 'image')) throw c10Fault('unsupported_vision', 'messages')
+  const detail = part.type === 'image' ? part.detail : part.image_url?.detail
+  if (detail !== undefined && !['auto', 'low', 'high'].includes(detail)) throw c10Fault('invalid_request', 'detail')
+  // Native host references get their URL from the message projector. The
+  // finished payload is checked again before dispatch, including dropped images.
+  const attachmentId = part.attachment?.attachmentId
+  if (resolveHostImages && part.type === 'image' && part.forwardImage !== true
+    && typeof attachmentId === 'string' && attachmentId.trim() !== '') {
+    const mediaType = part.attachment.mediaType
+    if (mediaType !== undefined && mediaType !== 'image/png' && mediaType !== 'image/jpeg') {
+      throw c10Fault('unsupported_vision', 'image_url')
+    }
+    return true
+  }
+  const value = part.type === 'image' ? part.attachment?.url : part.image_url?.url ?? part.image_url
+  if (!c10ImageAllowed(value, !combo && entry.id === C10_CLOUD_VISION)) throw c10Fault('unsupported_vision', 'image_url')
+  return true
 }
 
 export const ROUTE_MAIN = 'our-free-model'
@@ -119,6 +217,24 @@ function nativeAccountRequest(request) {
   return native
 }
 
+/**
+ * The effort ids one channel row declares, in picker order.
+ *
+ * Two producers, two shapes. The DSH host bridge reports a flat
+ * `efforts`/`x_ofm_efforts` id array, while a standalone channel worker hands
+ * back the OpenAI-shaped `reasoning: { efforts: [{ id, name, canonical }] }`
+ * that `toOpenAiModels` builds. Reading only the flat pair dropped every channel
+ * model's menu, so the model test fell back to the free lane's `balanced` and
+ * the gateway rejected the whole request.
+ */
+function declaredChannelEfforts(row) {
+  const flat = row.efforts ?? row.x_ofm_efforts
+  if (Array.isArray(flat)) return flat.filter(id => typeof id === 'string' && id !== '')
+  const list = row.reasoning !== null && typeof row.reasoning === 'object' ? row.reasoning.efforts : undefined
+  if (!Array.isArray(list)) return []
+  return list.map(level => typeof level === 'string' ? level : level?.id).filter(id => typeof id === 'string' && id !== '')
+}
+
 /** Project public model metadata only; never copy credentials from a runtime. */
 export function accountChannelCatalog(runtime) {
   if (typeof runtime?.catalog !== 'function' || typeof runtime?.complete !== 'function') return []
@@ -129,6 +245,8 @@ export function accountChannelCatalog(runtime) {
     const provider = row.id.slice(0, slash)
     const model = row.id.slice(slash + 1)
     if (slash < 1 || !model || !ACCOUNT_CHANNEL_PROVIDERS.includes(provider)) return []
+    const efforts = declaredChannelEfforts(row)
+    const effortDefault = row.effortDefault ?? row.x_ofm_effort_default ?? row.reasoning?.default
     return [{
       id: `account:${row.id}`, name: typeof row.name === 'string' && row.name !== '' ? row.name : row.id,
       channel: provider, accountChannel: true, accountProvider: provider, accountModel: model, accountModelId: row.id,
@@ -136,8 +254,9 @@ export function accountChannelCatalog(runtime) {
       contextWindow: capacity(row.contextWindow ?? row.context_window, 131072),
       maxOutput: capacity(row.maxOutput ?? row.max_tokens, 8192),
       vision: row.vision === true || row.inputModalities?.includes('image') === true || row.input?.includes('image') === true,
-      reasoning: row.reasoning === true || Array.isArray(row.efforts) || Array.isArray(row.x_ofm_efforts),
-      ...Array.isArray(row.efforts ?? row.x_ofm_efforts) ? { efforts: [...(row.efforts ?? row.x_ofm_efforts)] } : {},
+      reasoning: row.reasoning === true || (row.reasoning !== null && typeof row.reasoning === 'object') || efforts.length > 0,
+      ...efforts.length > 0 ? { efforts } : {},
+      ...efforts.includes(effortDefault) ? { effortDefault } : {},
     }]
   })
 }
@@ -170,6 +289,7 @@ export function createAccountChannelBridge(llm, onCatalogChanged = () => {}, acc
                 contextWindow: info?.context?.contextWindow,
                 maxOutput: info?.defaultMaxTokens,
                 efforts: info?.reasoning?.efforts?.map(level => typeof level === 'string' ? level : level.id),
+                effortDefault: info?.reasoning?.defaultEffort,
               }
             }))
           } catch { return [] } // A removed/unmounted provider contributes no rows.
@@ -400,8 +520,14 @@ export class FreeModelAdapter {
       return
     }
     const needsVision = hasRequestImage(options.messages)
-    const candidates = comboChain(entry, snapshot.catalog, snapshot.routing ?? {})
-      .filter(candidate => !needsVision || candidate.vision !== false)
+    const guardedVision = needsVision && assertC10Vision(entry, snapshot, options.messages, {
+      resolveHostImages: typeof this.deps.resolveImage === 'function',
+    })
+    const chain = comboChain(entry, snapshot.catalog, snapshot.routing ?? {})
+    if (guardedVision && chain.some(candidate => !isC10LocalVision(candidate, settings.aggregate))) {
+      throw c10Fault('cloud_vision_selection_required', 'model')
+    }
+    const candidates = chain.filter(candidate => !needsVision || candidate.vision !== false)
     if (candidates.length === 0) {
       rejectedTurn(0)
       yield { type: 'finish', reason: { kind: 'error', failure: {
@@ -518,6 +644,9 @@ export class FreeModelAdapter {
       ...options, maxTokens: Math.min(options.maxTokens ?? settings.defaultMaxTokens ?? entry.maxOutput, entry.maxOutput),
     }, entry, plan)
 
+    const guardedVision = assertC10Vision(entry, snapshot, options.messages, {
+      resolveHostImages: typeof this.deps.resolveImage === 'function',
+    })
     const sealed = isEacEntry(entry)
     const kilo = isKiloEntry(entry)
     const aggregate = isAggregateEntry(entry)
@@ -710,6 +839,9 @@ export class FreeModelAdapter {
       // caller's request, not the camouflage. Fail-open inside the runtime.
       if (this.deps.extensionRuntime?.applyRequestHooks !== undefined) {
         payload = await this.deps.extensionRuntime.applyRequestHooks(payload, { model: entry.id, wire, sessionId: session })
+      }
+      if (guardedVision && !assertC10Vision(entry, snapshot, payload.messages)) {
+        throw c10Fault('unsupported_vision', 'messages')
       }
       // The absorbed channels have no tool-name gate; their models see the
       // caller's tools exactly as declared, so the fingerprint pass is free-lane

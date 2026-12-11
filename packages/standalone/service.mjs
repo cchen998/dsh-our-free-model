@@ -8,7 +8,10 @@ import { ROUTE_MAIN, ROUTE_REGION } from '../../src/adapter.js'
 import { modelAvailability } from '../../src/model-test.js'
 import { STATE } from '../../src/probe.js'
 import { buildModelVisibility, isModelHidden } from '../../src/store.js'
-import { publicModelRows as publicCoreModelRows } from '../../src/core/completion.js'
+import { openAiMediaRows, publicModelRows as publicCoreModelRows } from '../../src/core/completion.js'
+import { createNvidiaMultimodal } from '../../src/multimodal.js'
+import { createAudioHttp } from '../../src/audio-http.js'
+import { normalizeLocalBaseUrl } from '../../src/local-models.js'
 import { generateKey, rankLanAddresses, startForwardServer, startLanRelay } from '../../src/forward.js'
 import { isLoopbackHost } from '../../src/trust.js'
 import { setFreeLaneProxies, setFreeLaneMaxTries } from '../../src/egress.js'
@@ -131,7 +134,7 @@ export async function startStandalone({
   // through here rather than re-derived: a test runner is never a Windows x64
   // host, and the update flow has to be exercisable where CI actually runs.
   desktopPlatform = process.platform, desktopArch = process.arch,
-  nativeCandidate, optionalWorkbenchOptions,
+  nativeCandidate, optionalWorkbenchOptions, c10,
 } = {}) {
   if (!isLoopbackHost(host)) throw new TypeError('the standalone service binds a loopback address only')
   if (typeof dataDir !== 'string' || !path.isAbsolute(dataDir)) throw new TypeError('dataDir must be an absolute path')
@@ -184,6 +187,7 @@ export async function startStandalone({
   const releaseLock = await acquireServiceLock(dataDir)
   let stores
   let runtime
+  let media
   let listener
   let management
   let channels
@@ -273,7 +277,7 @@ export async function startStandalone({
               enabled: !stopped && stores.settings.get().enabled !== false,
               key: stores.settings.get().forwardKey,
             }),
-            complete: runtime.complete, modelRows: runtime.publicModelRows,
+            complete: runtime.complete, modelRows: runtime.publicModelRows, media,
           })
         }
         const targetPort = relayTarget?.port ?? listener.port
@@ -402,20 +406,22 @@ export async function startStandalone({
     const core = runtime
     const channelRows = () => channels.publicModelRows()
     core.syncAggregateCatalog()
-    const completeCatalog = () => [...core.catalog.filter(row => !row.accountChannel), ...channelRows()]
     const completeState = () => {
       const base = core.state()
-      const catalog = completeCatalog()
+      const accountRows = channelRows()
+      const catalog = [...base.catalog.filter(row => !row.accountChannel), ...accountRows]
+      const bridgeIds = new Map(base.catalog.filter(row => row.accountChannel).map(row => [row.accountModelId, row.id]))
+      const modelTestIds = new Map(accountRows.map(row => [row, bridgeIds.get(row.id)]))
       // Keep raw native rows and their identity-collision evidence for the
-      // existing direct API. Source-qualified bridge rows remain internal to
-      // the core, where combo dispatch can distinguish the native provider.
+      // existing direct API. Combo dispatch and management tests use the
+      // source-qualified bridge IDs to distinguish the native provider.
       const familyKeysById = new Map(base.visibility.familyKeysById)
-      for (const row of channelRows()) familyKeysById.set(row.id, null)
+      for (const row of accountRows) familyKeysById.set(row.id, null)
       const visibility = buildModelVisibility(base.settings, familyKeysById)
       const available = stores.availability.get()
       const settings = base.settings
       const expose = settings?.exposeRegionModels !== false
-      const verdictOf = entry => modelAvailability(entry.id, available, Boolean(entry.channel)).availability
+      const verdictOf = entry => modelAvailability(modelTestIds.get(entry) ?? entry.id, available, Boolean(entry.channel)).availability
       const probeable = catalog.filter(entry => !entry.channel)
       const refusedAll = probeable.length > 0 && probeable.every(entry => verdictOf(entry) === STATE.unavailable)
       const usable = refusedAll ? catalog : catalog.filter(entry => verdictOf(entry) !== STATE.unavailable)
@@ -431,7 +437,7 @@ export async function startStandalone({
       const membership = {}
       if (main.length > 0) membership[ROUTE_MAIN] = [...new Set(main.map(entry => entry.id))]
       if (region.length > 0) membership[ROUTE_REGION] = [...new Set(region.map(entry => entry.id))]
-      return { ...base, catalog, visibility, membership, routableRows }
+      return { ...base, catalog, visibility, membership, routableRows, modelTestIds }
     }
     const publicRows = () => {
       const snapshot = completeState()
@@ -458,9 +464,25 @@ export async function startStandalone({
         if (options?.report) return { ...result, sources: { ...result.sources, ...channelResult?.sources } }
       },
     }
+    const nvidia = createNvidiaMultimodal({
+      readAggregate: () => settings.get().aggregate ?? {},
+      ...(c10?.mode === 'demo' ? { fetch: c10.nvidiaFetch, targets: c10.nvidiaTargets } : {}),
+    })
+    const defaultLocalBaseUrls = c10?.mode === 'demo' ? Object.fromEntries(
+      Object.entries(c10.defaultLocalBaseUrls ?? {}).map(([provider, value]) => {
+        const url = normalizeLocalBaseUrl(value)
+        if (!['127.0.0.1', '[::1]'].includes(new URL(url).hostname)) throw new TypeError('demo runners must be on loopback')
+        return [provider, url]
+      }),
+    ) : undefined
+    media = {
+      mode: c10?.mode === 'demo' ? 'demo' : 'live', nvidia, defaultLocalBaseUrls,
+      audio: createAudioHttp({ service: nvidia }),
+      openAiModelRows: () => openAiMediaRows(runtime.publicModelRows(), runtime.state(), nvidia),
+    }
     management = createManagement({
       stores, runtime, channels, eac, subscriptions, workbenchOptions, extensions, marketStatsClient, nativeCandidate: nativeCandidateReady,
-      magpieEngine, magpieModels, optionalWorkbench,
+      magpieEngine, magpieModels, optionalWorkbench, media,
       desktopPlatform, desktopArch,
       onEngineStarted: () => { settings.update({ magpieEnabled: true }); settings.flush() },
       onSubscriptionsChanged: () => runtime?.syncAggregateCatalog?.(),
@@ -484,7 +506,7 @@ export async function startStandalone({
     listener = await startForwardServer({
       config: () => ({ host, port: requestedPort, enabled: settings.get().enabled !== false, key: settings.get().forwardKey }),
       complete: runtime.complete,
-      modelRows: runtime.publicModelRows,
+      modelRows: runtime.publicModelRows, media,
       health: () => ({
         ok: true, service: PRODUCT, product: 'standalone', version: VERSION,
         capabilities: { anonymous: true, kilo: true, eac: true, accountChannels: true, webUi: true },

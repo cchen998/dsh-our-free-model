@@ -1,7 +1,8 @@
 // src/core/completion.js
-import { ROUTE_MAIN, ROUTE_REGION } from "./adapter.js";
-import { toOpenAiUsage } from "./forward.js";
+import { ROUTE_MAIN, ROUTE_REGION, assertC10Vision, c10ComboVisionFor, c10VisionFor, C10_CLOUD_VISION } from "./adapter.js";
+import { c10UpstreamFault, toOpenAiUsage } from "./forward.js";
 import { carryFailure } from "./http.js";
+import { isModelHidden } from "./store.js";
 import { effortsFor, defaultEffortFor } from "./effort.js";
 import { flattenResponsesTools, flatNamespaceToolName, normalizeToolName } from "./messages.js";
 function routableModelIds(snapshot) {
@@ -28,6 +29,35 @@ function publicModelRows(snapshot) {
     };
   });
 }
+function openAiMediaRows(rows, snapshot, nvidia) {
+  const entries = /* @__PURE__ */ new Map();
+  for (const row of snapshot.catalog) {
+    if (!entries.has(row.id) && !row.accountChannel && (!snapshot.routableRows || snapshot.routableRows.has(row))) entries.set(row.id, row);
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const result = [];
+  for (const row of rows) {
+    if (seen.has(row.id)) {
+      result.push(row);
+      continue;
+    }
+    seen.add(row.id);
+    const entry = entries.get(row.id) ?? row;
+    const vision = c10ComboVisionFor(entry, snapshot) ?? (entry.id === C10_CLOUD_VISION || entry.c10Local === true ? c10VisionFor(entry, snapshot.settings.aggregate) : (entry.visionEvidence ?? (entry.visionEvidence === void 0 ? entry.vision : null)) === true);
+    result.push({ ...row, x_ofm_capabilities: ["chat", ...vision === true ? ["vision"] : [], ...entry.c10Local === true ? ["local"] : []] });
+  }
+  if (snapshot.settings.enabled === false) return result;
+  const { speechModels, asrModels } = nvidia.describe();
+  for (const [models, capability] of [[speechModels, "tts"], [asrModels, "asr"]]) {
+    for (const model of models) {
+      const entry = { id: model.id, channel: "aggregate" };
+      if (model.status !== "configured" || seen.has(model.id) || isModelHidden(entry, snapshot.settings, snapshot.visibility)) continue;
+      seen.add(model.id);
+      result.push({ id: model.id, object: "model", created: 0, owned_by: "nvidia_nim", x_ofm_capabilities: [capability] });
+    }
+  }
+  return result;
+}
 function createForwardCompletion({ adapter, state, signal }) {
   return async (request, onChunk) => {
     if (signal?.aborted) throw Object.assign(new Error("model runtime is stopped"), { statusCode: 503 });
@@ -37,7 +67,8 @@ function createForwardCompletion({ adapter, state, signal }) {
       throw Object.assign(new Error(`model "${request.model}" not found`), { statusCode: 404 });
     }
     const openAi = request.openAi ?? {};
-    const messages = Array.isArray(request.messages) ? request.messages : fromOpenAiMessages(openAi, request.responses === true, entry.id);
+    const guardedVision = request.chat === true && assertC10Vision(entry, snapshot, openAi.messages);
+    const messages = Array.isArray(request.messages) ? request.messages : fromOpenAiMessages(openAi, request.responses === true, entry.id, guardedVision);
     const tools = Array.isArray(request.tools) ? request.tools : flattenResponsesTools(openAi.tools).tools;
     const handler = typeof onChunk === "function" ? onChunk : () => {
     };
@@ -62,6 +93,10 @@ function createForwardCompletion({ adapter, state, signal }) {
       handler(chunk);
       foldForwardOutcome(outcome, chunk);
     }
+    if (guardedVision && outcome.error !== void 0) {
+      if (options.signal?.aborted) options.signal.throwIfAborted();
+      throw c10UpstreamFault(outcome);
+    }
     if (outcome.truncated === true) {
       outcome.toolCalls = outcome.toolCalls.filter((call) => {
         try {
@@ -75,7 +110,7 @@ function createForwardCompletion({ adapter, state, signal }) {
     return outcome;
   };
 }
-function fromOpenAiMessages(body, isResponses, modelId) {
+function fromOpenAiMessages(body, isResponses, modelId, guardedVision = false) {
   const out = [];
   const rows = isResponses ? normaliseResponsesInput(body.input) : Array.isArray(body.messages) ? body.messages : [];
   for (const row of rows) {
@@ -93,7 +128,12 @@ function fromOpenAiMessages(body, isResponses, modelId) {
         if (typeof text === "string" && text !== "") content.push({ type: "text", text });
         const image = part?.image_url?.url ?? part?.image_url;
         if (typeof image === "string" && image !== "") {
-          content.push({ type: "image", attachment: { attachmentId: `url:${image.slice(0, 64)}`, mediaType: "image/png", bytes: 0, width: 0, height: 0, url: image } });
+          const detail = part?.image_url?.detail;
+          content.push({
+            type: "image",
+            ...guardedVision ? { forwardImage: true, ...detail === void 0 ? {} : { detail } } : {},
+            attachment: { attachmentId: `url:${typeof image === "string" ? image.slice(0, 64) : ""}`, mediaType: "image/png", bytes: 0, width: 0, height: 0, url: image }
+          });
         }
       }
     }
@@ -192,11 +232,11 @@ import { FreeModelAdapter, ROUTE_MAIN as ROUTE_MAIN2, ROUTE_REGION as ROUTE_REGI
 import { buildCatalog, buildEacCatalog, buildKiloCatalog, catalogFamilyKeys, freeListingRows, isEacEntry, isKiloEntry, parseListing, reviveKiloCatalog } from "./catalog.js";
 import { buildAggregateCatalog, isAggregateEntry } from "./aggregate.js";
 import { buildComboCatalog, isComboEntry, normalizeCombos, pruneRotation } from "./combos.js";
-import { JsonStore, SETTINGS_INITIAL, STATS_INITIAL, buildModelVisibility, migrateStats, pruneDays, recordTurn, recordUsage, isModelHidden } from "./store.js";
+import { JsonStore, SETTINGS_INITIAL, STATS_INITIAL, buildModelVisibility, migrateStats, pruneDays, recordTurn, recordUsage, isModelHidden as isModelHidden2 } from "./store.js";
 import { STATE, detectEgress, probeCatalog } from "./probe.js";
 import { CODE, UpstreamError, getJson } from "./http.js";
 import { runModelTest, modelAvailability } from "./model-test.js";
-import { DEFAULT_LEVEL } from "./effort.js";
+import { DEFAULT_LEVEL, defaultEffortFor as defaultEffortFor2, hasDeclaredEffortMenu } from "./effort.js";
 import { fetchSealedListing } from "./eac.js";
 import { fetchKiloListing } from "./kilo.js";
 import { sessionForConversation } from "./upstream.js";
@@ -635,19 +675,26 @@ function createModelRuntime({
     return true;
   }
   const latestTests = /* @__PURE__ */ new Map();
-  async function testModel(id, effort = DEFAULT_LEVEL, { signal } = {}) {
+  function findTestEntry(id) {
+    const exact = catalog.find((candidate) => candidate.id === id);
+    if (exact !== void 0) return exact;
+    return catalog.find((candidate) => candidate.accountChannel === true && candidate.accountModelId === id);
+  }
+  async function testModel(id, effort, { signal } = {}) {
     if (disposed) throw new UpstreamError("Model runtime stopped", CODE.aborted);
     if (settings.get().enabled === false) throw new UpstreamError("Inference is paused", CODE.client);
-    const entry = catalog.find((candidate) => candidate.id === id);
+    const entry = findTestEntry(id);
     if (!entry) throw new UpstreamError('Unknown model "' + id + '"', CODE.client, { status: 404 });
+    const key = entry.id;
     const token = {};
-    latestTests.set(id, token);
+    latestTests.set(key, token);
     const generation = egressGeneration;
-    const selectedEffort = effort === void 0 || effort === "" ? DEFAULT_LEVEL : effort;
+    const requested = effort === "" ? void 0 : effort;
+    const selectedEffort = entry.accountChannel === true && hasDeclaredEffortMenu(entry) && !entry.efforts.includes(requested) ? defaultEffortFor2(entry) : requested === void 0 ? DEFAULT_LEVEL : requested;
     const linkedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
     const persist = (row) => {
-      if (disposed || linkedSignal.aborted || latestTests.get(id) !== token || generation !== egressGeneration) return false;
-      availability.edit((value) => ({ ...value, manualResults: { ...value.manualResults, [id]: row } }));
+      if (disposed || linkedSignal.aborted || latestTests.get(key) !== token || generation !== egressGeneration) return false;
+      availability.edit((value) => ({ ...value, manualResults: { ...value.manualResults, [key]: row } }));
       availability.flush();
       emitTopology();
       return !availability.writeFailed;
@@ -669,7 +716,7 @@ function createModelRuntime({
       if (error?.code !== CODE.aborted) persist({ state: STATE.unknown, source: "manual", at: Date.now(), detail: String(error?.message ?? error).slice(0, 200) });
       throw error;
     } finally {
-      if (latestTests.get(id) === token) latestTests.delete(id);
+      if (latestTests.get(key) === token) latestTests.delete(key);
     }
   }
   return {
@@ -753,7 +800,7 @@ function computeMembership(catalog, availabilitySnapshot, settings, visibility) 
   const region = [];
   for (const entry of usable) {
     if (entry.needsReauth === true) continue;
-    if (isModelHidden(entry, settings, visibilityIndex)) continue;
+    if (isModelHidden2(entry, settings, visibilityIndex)) continue;
     const verdict = verdictOf(entry);
     if (verdict !== STATE.regionBlocked) main.push(entry.id);
     else if (expose) region.push(entry.id);
@@ -886,6 +933,7 @@ export {
   createRuntimeStores,
   foldForwardOutcome,
   fromOpenAiMessages,
+  openAiMediaRows,
   publicModelRows,
   routableModelIds
 };

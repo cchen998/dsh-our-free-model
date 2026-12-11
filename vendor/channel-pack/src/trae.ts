@@ -75,9 +75,10 @@ export const TRAE_LOGIN_TIMEOUT_MS = 10 * 60 * 1000
  *
  * - `machine_id`：32 位 hex 字符串（设备指纹），登录时生成，**不可每次重新生成**。
  *   上传端按 `machine_id` 标识设备，换机器需要重新登录。
- * - `device_id`：16 位纯数字（签到设备号），登录时生成。同一天内两个账号
+ * - `device_id`：32 位 hex，登录时生成（{@link generateDeviceId}）。同一天内两个账号
  *   共用同一 device_id 会让签到互斥（第二个账号报已签到）。
- *   因此每个账号必须有自己的 device_id。
+ *   因此每个账号必须有自己的 device_id。对话与签到请求头实际发送的是按 uid
+ *   派生的 15 位数字（{@link traeChatDeviceId}、`traeCheckinHeaders`）。
  * - `refresh_token`：ExchangeToken 每次返回会轮换，续期后必须回写。
  */
 export interface TraeCredential {
@@ -220,10 +221,31 @@ export function traeSOLOHeaders(
   if (credential.machine_id.length > 0) {
     headers['X-Machine-Id'] = deriveRotatingMachineId(credential.machine_id, machineIdGeneration)
   }
-  if (credential.device_id.length > 0) {
-    headers['X-Device-Id'] = credential.device_id
+  const chatDeviceId = traeChatDeviceId(credential)
+  if (chatDeviceId.length > 0) {
+    headers['X-Device-Id'] = chatDeviceId
   }
   return headers
+}
+
+/** TRAE 对话端点接受的设备号形态：15 位以内的纯数字。 */
+const TRAE_CHAT_DEVICE_ID_PATTERN = /^\d{1,15}$/
+
+/**
+ * 对话与模型列表请求使用的 `X-Device-Id`。
+ *
+ * 登录时生成的 `device_id` 是 32 位 hex（{@link generateDeviceId}）。TRAE 对话端点
+ * 拒收这种形态，返回 HTTP 200 + SSE `code 4011`（文案是限流，实际与额度无关，
+ * issue #1169）。这里改用与签到相同的 uid 派生 15 位数字（{@link deriveDeviceId15}），
+ * 每个账号一个稳定设备号，签到与对话共用同一身份。已是合法形态的值原样保留；
+ * 缺 uid 时退回原值。
+ */
+export function traeChatDeviceId(credential: TraeCredential): string {
+  const raw = typeof credential.device_id === 'string' ? credential.device_id.trim() : ''
+  if (TRAE_CHAT_DEVICE_ID_PATTERN.test(raw)) return raw
+  const uid = typeof credential.uid === 'string' ? credential.uid.trim() : ''
+  if (uid.length === 0) return raw
+  return deriveDeviceId15(uid)
 }
 
 /**
@@ -1484,10 +1506,10 @@ export const TRAE_FUNCTION = 'solo_work_lite'
 
 // ── Max 路由预算 ──
 
-/**
- * 包含输入与输出的保守总窗口上限（200K）。
- */
-export const TRAE_MAX_CONTEXT_TOKENS = 200_000
+/** 普通模式（Dev）维持原有的总窗口上限。 */
+export const TRAE_DEV_CONTEXT_TOKENS = 200_000
+/** Max 只使用模型声明的窗口，最高 1M。 */
+export const TRAE_MAX_CONTEXT_TOKENS = 1_000_000
 /**
  * 默认提示词预算（168K），为 32K 输出预留空间。
  */
@@ -1498,7 +1520,7 @@ export const TRAE_MAX_OUTPUT_TOKENS = 32_000
 export const TRAE_MAX_MODE_TYPE = 1
 
 /**
- * 构造 Max 路由字段，同时收敛输入与输出之和到 200K。
+ * 构造 Max 路由字段，按远端声明约束输入与输出之和，最高 1M。
  *
  * 对齐 `Trae2api-cn/src/trae_remote_client.py:356-397` 的 `_max_mode_fields`。
  * 实测要点：
@@ -1518,7 +1540,7 @@ export function traeMaxModeFields(
   maxContext: number,
   outputMax?: number,
 ): Record<string, unknown> {
-  const context = Math.min(Number.isFinite(maxContext) && maxContext > 0 ? maxContext : TRAE_MAX_CONTEXT_TOKENS, TRAE_MAX_CONTEXT_TOKENS)
+  const context = Math.min(Number.isFinite(maxContext) && maxContext > 0 ? maxContext : TRAE_DEV_CONTEXT_TOKENS, TRAE_MAX_CONTEXT_TOKENS)
   const output = Math.min(outputMax !== undefined && Number.isFinite(outputMax) && outputMax > 0 ? outputMax : TRAE_MAX_OUTPUT_TOKENS, TRAE_MAX_OUTPUT_TOKENS, context)
   return {
     model_auto_selection: {

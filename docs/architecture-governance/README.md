@@ -8,7 +8,7 @@
 | --- | --- |
 | 主仓基线 | `origin/main` = `04976f4c`（2026-12-05，3.0.0 发布后重签） |
 | 本轮开发分支 | `arch/dev-merged-20261206`（起始于 `5a441a83`，已合入 3.0.0 / `04976f4c`；本地，未 push） |
-| 隔离 worktree | `D:\our free model\.ofm-arch-dev` |
+| 隔离 worktree | 仓库根目录下的 `.ofm-arch-dev` |
 | 扩展仓基线 | `origin/main` = `568d634`（2026-12-05，`chore: rebuild and sign the extension registries`） |
 | 扩展仓开发分支 | `arch/ext-dev-baseline-20261206`（本地，未 push） |
 | 历史治理分支 | `refactor/ofm-architecture-entropy`（`cbd7c917`）：**归档参考**，其本地 PASS 结果不自动适用于本基线 |
@@ -32,6 +32,7 @@
 | 公共运行时 | 主仓 `src/core/runtime.js` | 原生 candidate、auth、provider-state、transport |
 | 产品模型桥 | 主仓 `src/plugin-platform/product-models.mjs` | 模型目录、账号选择、执行桥接与账本写入 |
 | 插件平台 | 主仓 `src/plugin-platform/**` | loader/runtime/rpc/candidate/production/transport/install/sources |
+| 可选 Magpie 进程监管 | 主仓 `src/magpie/product.mjs`、`src/magpie/posix-supervisor.mjs` | DSH 与独立端共用工作台工厂，POSIX 监管进程维护私有后代登记表 |
 | 插件 SDK 源码 | 主仓 `packages/plugin-sdk/` | 扩展仓 `sdk/` 是锁定分发副本，更新必须同步 |
 | F06 制品库 | 扩展仓 `scripts/artifact-lib/` | 主仓 `src/plugin-platform/artifacts/consumer/` 是锁定副本 |
 | 原生包源码 | 扩展仓 `packages/*` | 经 artifact 构建进入 registry 与锁定 bundle |
@@ -49,11 +50,14 @@
 | 提交生产状态 | `src/plugin-platform/production.mjs` 的 `statePort` | 先 draft 后持久化，成功才替换内存；保留 version 1 格式 |
 | 表达未知用量 | completion 写入 `record.noUsage`，账本按未知处理 | 缺 usage 与真实零必须分开 |
 | 流终态判定 | `src/plugin-platform/stream-terminal.mjs` | adapter/transport 共用；非 Chat reason 的协议差异保留 |
+| OpenAI 音频入口 | `src/forward.js`、`src/audio-http.js` | 独立端监听和管理页共享进程内配额，插件使用同一协议处理器。LAN 和 Gemini 沿用文本目录。 |
+| NVIDIA 语音、图片准入与本地目录 | `src/multimodal.js`、`src/adapter.js`、`src/local-models.js` | 管理页复用现有鉴权、聚合目录和设置写入。合成演示由 `scripts/multimodal-demo.mjs` 显式启动。 |
 | 发布文件预算 | `src/updater.js` 的 `MAX_FILES` | 发布声明与载荷展开共用同一上限 |
 | 通用版本比较 / manifest 降级 | `src/semver.js` | 不合并 SDK legacy-semver（解析语义不同） |
 | 签名规范化 | `src/updater.js` / `src/plugin-platform/sources/security.mjs` 的 `stableStringify` | 与 artifact canonical 是两个协议域，不合并 |
 | F06 artifact canonical | 扩展仓 `scripts/artifact-lib/`；主仓 consumer 是锁定副本 | 只通过黄金向量对齐，不改生产实现 |
 | 浏览器半端共享页面 | `client.js`（生成物）与 `client/`（源码分片） | 独立端通过 `scripts/lib/standalone-shared-ui.mjs` 装配；禁止再复制一份页面实现 |
+| 启停可选 Magpie 工作台 | `src/magpie/product.mjs` → `src/magpie/launcher.mjs` | 两个产品入口共用；POSIX 由私有登记表确认进程和端口，Windows 使用现有 Job 路径 |
 | 旧渠道登录/额度 | `vendor/channel-pack/src/` | 与扩展仓 API3 包不是等价副本；同名不代表同协议 |
 | 市场 registry 默认地址 | `src/extensions.js` 与 `src/plugin-platform/sources/config.mjs` | 同一静态 locator 数据，只保留一个来源（迁移中） |
 | 查看市场版本历史 / 回滚 | legacy：`src/extensions.js` 的 `installedHistory`/`rollback`；native：`sources.versions` + `src/plugin-platform/install/index.mjs` 的 `history`/`rollback` | 两个协议域；页面只做投影适配，不复制安装状态；native 默认未接线 |

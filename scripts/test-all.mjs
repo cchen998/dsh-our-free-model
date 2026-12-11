@@ -90,6 +90,9 @@ const suites = [
   ['magpie-models', 'magpie-models-test.mjs', []],
   ['magpie-policy', 'magpie-policy-test.mjs', []],
   ['magpie-plugin', 'magpie-plugin-test.mjs', []],
+  ['magpie-product', '../src/magpie/tests/product.test.mjs', []],
+  ['magpie-posix-launcher', '../src/magpie/tests/launcher-posix.test.mjs', []],
+  ['magpie-windows-launcher', '../src/magpie/tests/launcher.test.mjs', []],
   ['workbench', 'workbench-test.mjs', []],
   ['workbench-dialog-state', 'workbench-dialog-state-test.mjs', []],
   ['workbench-library', 'workbench-library-test.mjs', []],
@@ -109,6 +112,7 @@ const suites = [
   ['channel-credits-rpc', 'channel-credits-rpc-test.mjs', []],
   ['channel-credits-ui', 'channel-credits-ui-test.mjs', []],
   ['channel-model-actions', 'channel-model-actions-test.mjs', []],
+  ['trae-max-context-ui', 'trae-max-context-ui-test.mjs', []],
   ['channel-login', 'channel-login-test.mjs', []],
   ['channel-backup-ui', 'channel-backup-ui-test.mjs', []],
   ['qoder-catalog', 'qoder-catalog-test.mjs', []],
@@ -218,8 +222,14 @@ const suites = [
   ['route', 'route-test.mjs', []],
   ['combo-advance', 'combo-advance-test.mjs', []],
   ['account-channel-routing', 'account-channel-routing-test.mjs', []],
+  ['account-channel-model', 'account-channel-model-test.mjs', []],
   ['prompt-saver', 'prompt-saver-test.mjs', []],
   ['anthropic', 'anthropic-test.mjs', []],
+  ['nvidia-multimodal', 'nvidia-multimodal-test.mjs', []],
+  ['audio-http', 'audio-http-test.mjs', []],
+  ['local-models', 'local-models-test.mjs', []],
+  ['standalone-multimodal-ui', 'standalone-multimodal-ui-test.mjs', []],
+  ['multimodal-gateway', 'multimodal-gateway-test.mjs', []],
   ['aggregate', 'aggregate-test.mjs', []],
   ['aggregate-wiring', 'aggregate-wiring-test.mjs', []],
   ['model-test', 'model-test-test.mjs', []],
@@ -261,11 +271,13 @@ const SUITE_TIMEOUT_MS = process.platform === 'win32' ? 180_000 : 120_000
  */
 function runSuite(script, args, timeoutMs = SUITE_TIMEOUT_MS) {
   return new Promise(resolve => {
+    const env = testEnvironment()
+    if (env.OFM_BROWSER_EXECUTABLE) env.OFM_BROWSER_PATH = env.OFM_BROWSER_EXECUTABLE
     const child = spawn(process.execPath, [path.join(scriptsDir, script), ...args], {
       stdio: ['ignore', 'pipe', 'pipe'],
       // Offline suites mock Node fetch. The Bun protocol has its own loopback
       // tests; never let an existing mock accidentally send a live request.
-      env: { ...testEnvironment(), NODE_OPTIONS: `--import "${new URL('./lib/offline-preload.mjs', import.meta.url).href}"` },
+      env: { ...env, NODE_OPTIONS: `--import "${new URL('./lib/offline-preload.mjs', import.meta.url).href}"` },
     })
     let stdout = ''
     let stderr = ''
