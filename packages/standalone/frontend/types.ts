@@ -1,4 +1,5 @@
 export type C10Page = 'local-models' | 'multimodal-studio'
+export type LocalStudioPage = 'overview' | 'models' | 'chat' | 'image' | 'video' | 'voice' | 'agents' | 'channels' | 'monitor' | 'benchmarks' | 'settings'
 export type Page = string
 export type VisibilityLane = 'free' | 'kilo' | 'eac' | 'aggregate' | 'subscription' | 'combo' | 'account' | 'extension'
 
@@ -264,5 +265,5 @@ export interface Host {
   saveSettings(settings: Partial<ServiceSettings>): Promise<ServiceSettings>
   /** Lift the cooldown on every free-lane exit; returns how many were cleared. */
   clearLaneExits(): Promise<number>
-  request<T = unknown>(path: string, body?: unknown, timeoutMs?: number): Promise<T>
+  request<T = unknown>(path: string, body?: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<T>
 }
